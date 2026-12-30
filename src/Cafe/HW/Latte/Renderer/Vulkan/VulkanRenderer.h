@@ -569,6 +569,10 @@ private:
 	// draw synchronization helper
 	void sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass = false);
 	bool sync_vertexStageHasPendingWrites() const;
+	// set if ending the active renderpass was avoided (only if optimizeForTileBasedGPU is set)
+	// PanVK exposes VK_EXT_attachment_feedback_loop_layout, but texture reads don't see attachment writes of the same renderpass
+	// so if a later drawcall samples an active attachment, the renderpass has to be split after all
+	bool m_renderPassSplitSkipped{};
 	void sync_RenderPassLoadTextures(CachedFBOVk* fboVk);
 	void sync_RenderPassStoreTextures(CachedFBOVk* fboVk);
 

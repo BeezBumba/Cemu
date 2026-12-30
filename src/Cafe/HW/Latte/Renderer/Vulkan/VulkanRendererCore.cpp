@@ -1269,6 +1269,9 @@ void VulkanRenderer::draw_setRenderPass()
 	// a fragment->vertex dependency is not possible inside a renderpass
 	if (m_featureControl.optimizeForTileBasedGPU && m_state.descriptorSetsChanged && sync_vertexStageHasPendingWrites())
 		overridePassReuse = true;
+	// make prior attachment writes visible to texture reads
+	if (m_renderPassSplitSkipped && currentSelfDependencyInfo.HasSelfDependency())
+		overridePassReuse = true;
 
 	if (!overridePassReuse && m_state.activeRenderpassFBO == fboVk)
 	{
@@ -1330,6 +1333,7 @@ void VulkanRenderer::draw_endRenderPass()
 		vkCmdEndRenderPass(m_state.currentCommandBuffer);
 	sync_RenderPassStoreTextures(m_state.activeRenderpassFBO);
 	m_state.activeRenderpassFBO = nullptr;
+	m_renderPassSplitSkipped = false;
 }
 
 // Defined in the Common renderer
@@ -2002,7 +2006,11 @@ void VulkanRenderer::draw_endSequence()
 	if (m_recordedDrawcalls >= m_submitThreshold || hasReadback)
 	{
 		if (!hasReadback && submit_canDeferToRenderPassEnd())
+		{
+			if (!m_submitAtRenderPassEnd)
+				m_renderPassSplitSkipped = true;
 			m_submitAtRenderPassEnd = true;
+		}
 		else
 			SubmitCommandBuffer();
 	}

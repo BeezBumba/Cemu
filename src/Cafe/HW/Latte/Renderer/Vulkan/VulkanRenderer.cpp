@@ -4091,6 +4091,8 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 	if (m_featureControl.optimizeForTileBasedGPU)
 	{
 		const uint32 lastUse = bufferCache_getLastUse(bufferOffset, size);
+		if (m_state.activeRenderpassFBO)
+			m_renderPassSplitSkipped = true; // stays set until the renderpass ends, which happens below if the range is already in use
 		if (m_bufferCacheMappedPtr && lastUse <= m_countCommandBufferFinished)
 		{
 			// not accessed by the current command buffer or any that is still in flight. Host writes become visible to the GPU on submit
