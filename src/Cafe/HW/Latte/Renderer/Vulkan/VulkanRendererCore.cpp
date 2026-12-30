@@ -1021,17 +1021,42 @@ void VulkanRenderer::SurfaceSync(Latte::E_COHER_CNTL coher, MPTR address, uint32
 		m_state.colorBufferSyncPending = true;
 }
 
+// returns true if a vertex or geometry shader texture has rendertarget writes which are not yet visible to these stages
+// only used if optimizeForTileBasedGPU is set, otherwise every barrier includes all shader stages
+bool VulkanRenderer::sync_vertexStageHasPendingWrites() const
+{
+	for (VkDescriptorSetInfo* dsInfo : {m_state.activeVertexDS, m_state.activeGeometryDS})
+	{
+		if (!dsInfo)
+			continue;
+		for (auto& tex : dsInfo->list_fboCandidates)
+		{
+			if (tex->m_vkFlushIndex_write >= m_state.vertexStageSyncedFlushIndex)
+				return true;
+		}
+	}
+	return false;
+}
+
 void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass)
 {
 	bool writeFlushRequired = withinFeedbackLoopRenderPass; // feedback loop still requires us to emit a barrier
+	// on tile-based GPUs vertex processing for a renderpass normally overlaps with the fragment work of previous renderpasses
+	// a fragment->vertex dependency prevents this, so only include the vertex stages if they actually read a texture with pending writes
+	const bool minimizeVertexSync = m_featureControl.optimizeForTileBasedGPU;
+	const uint64 vertexSyncedIndex = minimizeVertexSync ? m_state.vertexStageSyncedFlushIndex : m_state.currentFlushIndex;
+	bool vertexStageSyncRequired = !minimizeVertexSync;
 
 	if (m_state.activeVertexDS)
 	{
 		for (auto& tex : m_state.activeVertexDS->list_fboCandidates)
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
-			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+			if (tex->m_vkFlushIndex_write >= vertexSyncedIndex)
+			{
 				writeFlushRequired = true;
+				vertexStageSyncRequired = true;
+			}
 		}
 	}
 	if (m_state.activeGeometryDS)
@@ -1039,8 +1064,11 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		for (auto& tex : m_state.activeGeometryDS->list_fboCandidates)
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
-			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+			if (tex->m_vkFlushIndex_write >= vertexSyncedIndex)
+			{
 				writeFlushRequired = true;
+				vertexStageSyncRequired = true;
+			}
 		}
 	}
 	if (m_state.activePixelDS)
@@ -1088,10 +1116,13 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		else
 		{
 			// dst
-			dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | m_graphicsShaderStageMask;
+			const VkPipelineStageFlags shaderStages = vertexStageSyncRequired ? m_graphicsShaderStageMask : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+			if (vertexStageSyncRequired)
+				m_state.vertexStageSyncedFlushIndex = m_state.currentFlushIndex + 1;
+			dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | shaderStages;
 			memoryBarrier.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 
-			dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | m_graphicsShaderStageMask;
+			dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | shaderStages;
 			memoryBarrier.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 		}
 
@@ -1140,10 +1171,12 @@ void VulkanRenderer::sync_RenderPassLoadTextures(CachedFBOVk* fboVk)
 		memoryBarrier.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
 		// dst
-		dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | m_graphicsShaderStageMask;
+		// vertex stage reads are tracked separately via vertexStageSyncedFlushIndex if optimizeForTileBasedGPU is set
+		const VkPipelineStageFlags shaderStages = m_featureControl.optimizeForTileBasedGPU ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : m_graphicsShaderStageMask;
+		dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | shaderStages;
 		memoryBarrier.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 
-		dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | m_graphicsShaderStageMask;
+		dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | shaderStages;
 		memoryBarrier.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStage, dstStage, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
@@ -1233,6 +1266,9 @@ void VulkanRenderer::draw_setRenderPass()
 	bool feedbackLoopHandlesSelfDependency = UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency();
 	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency;
 	bool overridePassReuse = selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier);
+	// a fragment->vertex dependency is not possible inside a renderpass
+	if (m_featureControl.optimizeForTileBasedGPU && m_state.descriptorSetsChanged && sync_vertexStageHasPendingWrites())
+		overridePassReuse = true;
 
 	if (!overridePassReuse && m_state.activeRenderpassFBO == fboVk)
 	{

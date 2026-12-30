@@ -138,6 +138,7 @@ struct AArch64GenContext_t : CodeGenerator
 	void compare_s32(IMLInstruction* imlInstruction);
 	bool load(IMLInstruction* imlInstruction, bool indexed);
 	bool store(IMLInstruction* imlInstruction, bool indexed);
+	WReg calcEffectiveAddress(WReg memReg, sint32 memOffset, bool indexed, WReg indexReg);
 	void atomic_cmp_store(IMLInstruction* imlInstruction);
 	bool macro(IMLInstruction* imlInstruction);
 	void call_imm(IMLInstruction* imlInstruction);
@@ -332,6 +333,27 @@ constexpr uint64 ones(uint32 size)
 {
 	return (size == 64) ? 0xffffffffffffffff : ((uint64)1 << size) - 1;
 }
+
+// returns true if the value can be encoded as an immediate of a 32bit logical instruction (and, orr, eor)
+// valid values consist of a repeating 2, 4, 8, 16 or 32 bit element, which contains a single (rotated) run of set bits
+constexpr bool isLogicalImm32(uint32 value)
+{
+	uint32 elementSize = 32;
+	while (elementSize > 2)
+	{
+		const uint32 halfSize = elementSize / 2;
+		const uint32 halfMask = (1u << halfSize) - 1;
+		if ((value & halfMask) != ((value >> halfSize) & halfMask))
+			break;
+		elementSize = halfSize;
+	}
+	const uint32 elementMask = (uint32)ones(elementSize);
+	const uint32 element = value & elementMask;
+	const uint32 rotated = ((element >> 1) | (element << (elementSize - 1))) & elementMask;
+	return std::popcount(element ^ rotated) == 2;
+}
+static_assert(isLogicalImm32(0xFF) && isLogicalImm32(0xF000000F) && isLogicalImm32(0x55555555) && isLogicalImm32(0xFFFFFFFE));
+static_assert(!isLogicalImm32(0) && !isLogicalImm32(0xFFFFFFFF) && !isLogicalImm32(0x5) && !isLogicalImm32(0x12345678));
 
 constexpr bool isAdrImmValidFPR(sint32 imm, uint32 bits)
 {
@@ -619,18 +641,39 @@ bool AArch64GenContext_t::r_r_s32(IMLInstruction* imlInstruction)
 	}
 	else if (imlInstruction->operation == IMLOperation::OP_AND)
 	{
-		mov(TEMP_GPR1.WReg, immS32);
-		and_(regR, regA, TEMP_GPR1.WReg);
+		if (isLogicalImm32((uint32)immS32))
+		{
+			and_(regR, regA, (uint32)immS32);
+		}
+		else
+		{
+			mov(TEMP_GPR1.WReg, immS32);
+			and_(regR, regA, TEMP_GPR1.WReg);
+		}
 	}
 	else if (imlInstruction->operation == IMLOperation::OP_OR)
 	{
-		mov(TEMP_GPR1.WReg, immS32);
-		orr(regR, regA, TEMP_GPR1.WReg);
+		if (isLogicalImm32((uint32)immS32))
+		{
+			orr(regR, regA, (uint32)immS32);
+		}
+		else
+		{
+			mov(TEMP_GPR1.WReg, immS32);
+			orr(regR, regA, TEMP_GPR1.WReg);
+		}
 	}
 	else if (imlInstruction->operation == IMLOperation::OP_XOR)
 	{
-		mov(TEMP_GPR1.WReg, immS32);
-		eor(regR, regA, TEMP_GPR1.WReg);
+		if (isLogicalImm32((uint32)immS32))
+		{
+			eor(regR, regA, (uint32)immS32);
+		}
+		else
+		{
+			mov(TEMP_GPR1.WReg, immS32);
+			eor(regR, regA, TEMP_GPR1.WReg);
+		}
 	}
 	else if (imlInstruction->operation == IMLOperation::OP_MULTIPLY_SIGNED)
 	{
@@ -1019,6 +1062,23 @@ bool AArch64GenContext_t::macro(IMLInstruction* imlInstruction)
 	return false;
 }
 
+// returns the register holding the 32bit PPC address. Uses TEMP_GPR1 if a calculation is necessary
+WReg AArch64GenContext_t::calcEffectiveAddress(WReg memReg, sint32 memOffset, bool indexed, WReg indexReg)
+{
+	WReg addressReg = memReg;
+	if (memOffset != 0)
+	{
+		add_imm(TEMP_GPR1.WReg, addressReg, memOffset, TEMP_GPR1.WReg);
+		addressReg = TEMP_GPR1.WReg;
+	}
+	if (indexed)
+	{
+		add(TEMP_GPR1.WReg, addressReg, indexReg);
+		addressReg = TEMP_GPR1.WReg;
+	}
+	return addressReg;
+}
+
 bool AArch64GenContext_t::load(IMLInstruction* imlInstruction, bool indexed)
 {
 	cemu_assert_debug(imlInstruction->op_storeLoad.registerData.GetRegFormat() == IMLRegFormat::I32);
@@ -1032,11 +1092,8 @@ bool AArch64GenContext_t::load(IMLInstruction* imlInstruction, bool indexed)
 	WReg memReg = gpReg<WReg>(imlInstruction->op_storeLoad.registerMem);
 	WReg dataReg = gpReg<WReg>(imlInstruction->op_storeLoad.registerData);
 
-	add_imm(TEMP_GPR1.WReg, memReg, memOffset, TEMP_GPR1.WReg);
-	if (indexed)
-		add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, gpReg<WReg>(imlInstruction->op_storeLoad.registerMem2));
-
-	auto adr = AdrExt(MEM_BASE_REG, TEMP_GPR1.WReg, ExtMod::UXTW);
+	WReg indexReg = indexed ? gpReg<WReg>(imlInstruction->op_storeLoad.registerMem2) : wzr;
+	auto adr = AdrExt(MEM_BASE_REG, calcEffectiveAddress(memReg, memOffset, indexed, indexReg), ExtMod::UXTW);
 	if (imlInstruction->op_storeLoad.copyWidth == 32)
 	{
 		ldr(dataReg, adr);
@@ -1048,11 +1105,9 @@ bool AArch64GenContext_t::load(IMLInstruction* imlInstruction, bool indexed)
 		if (switchEndian)
 		{
 			ldrh(dataReg, adr);
-			rev(dataReg, dataReg);
+			rev16(dataReg, dataReg);
 			if (signExtend)
-				asr(dataReg, dataReg, 16);
-			else
-				lsr(dataReg, dataReg, 16);
+				sxth(dataReg, dataReg);
 		}
 		else
 		{
@@ -1088,10 +1143,8 @@ bool AArch64GenContext_t::store(IMLInstruction* imlInstruction, bool indexed)
 	sint32 memOffset = imlInstruction->op_storeLoad.immS32;
 	bool swapEndian = imlInstruction->op_storeLoad.flags2.swapEndian;
 
-	add_imm(TEMP_GPR1.WReg, memReg, memOffset, TEMP_GPR1.WReg);
-	if (indexed)
-		add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, gpReg<WReg>(imlInstruction->op_storeLoad.registerMem2));
-	AdrExt adr = AdrExt(MEM_BASE_REG, TEMP_GPR1.WReg, ExtMod::UXTW);
+	WReg indexReg = indexed ? gpReg<WReg>(imlInstruction->op_storeLoad.registerMem2) : wzr;
+	AdrExt adr = AdrExt(MEM_BASE_REG, calcEffectiveAddress(memReg, memOffset, indexed, indexReg), ExtMod::UXTW);
 	if (imlInstruction->op_storeLoad.copyWidth == 32)
 	{
 		if (swapEndian)
@@ -1108,8 +1161,7 @@ bool AArch64GenContext_t::store(IMLInstruction* imlInstruction, bool indexed)
 	{
 		if (swapEndian)
 		{
-			rev(TEMP_GPR2.WReg, dataReg);
-			lsr(TEMP_GPR2.WReg, TEMP_GPR2.WReg, 16);
+			rev16(TEMP_GPR2.WReg, dataReg);
 			strh(TEMP_GPR2.WReg, adr);
 		}
 		else
@@ -1173,12 +1225,9 @@ bool AArch64GenContext_t::fpr_load(IMLInstruction* imlInstruction, bool indexed)
 
 	if (mode == PPCREC_FPR_LD_MODE_SINGLE)
 	{
-		add_imm(TEMP_GPR1.WReg, realRegisterMem, adrOffset, TEMP_GPR1.WReg);
-		if (indexed)
-			add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, indexReg);
-		ldr(TEMP_GPR2.WReg, AdrExt(MEM_BASE_REG, TEMP_GPR1.WReg, ExtMod::UXTW));
-		rev(TEMP_GPR2.WReg, TEMP_GPR2.WReg);
-		fmov(dataSReg, TEMP_GPR2.WReg);
+		// byteswap in the FPR to avoid the GPR->FPR transfer
+		ldr(dataSReg, AdrExt(MEM_BASE_REG, calcEffectiveAddress(realRegisterMem, adrOffset, indexed, indexReg), ExtMod::UXTW));
+		rev32(VReg8B(dataSReg.getIdx()), VReg8B(dataSReg.getIdx()));
 
 		if (imlInstruction->op_storeLoad.flags2.notExpanded)
 		{
@@ -1191,12 +1240,8 @@ bool AArch64GenContext_t::fpr_load(IMLInstruction* imlInstruction, bool indexed)
 	}
 	else if (mode == PPCREC_FPR_LD_MODE_DOUBLE)
 	{
-		add_imm(TEMP_GPR1.WReg, realRegisterMem, adrOffset, TEMP_GPR1.WReg);
-		if (indexed)
-			add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, indexReg);
-		ldr(TEMP_GPR2.XReg, AdrExt(MEM_BASE_REG, TEMP_GPR1.WReg, ExtMod::UXTW));
-		rev(TEMP_GPR2.XReg, TEMP_GPR2.XReg);
-		fmov(dataDReg, TEMP_GPR2.XReg);
+		ldr(dataDReg, AdrExt(MEM_BASE_REG, calcEffectiveAddress(realRegisterMem, adrOffset, indexed, indexReg), ExtMod::UXTW));
+		rev64(VReg8B(dataDReg.getIdx()), VReg8B(dataDReg.getIdx()));
 	}
 	else
 	{
@@ -1221,12 +1266,16 @@ bool AArch64GenContext_t::fpr_store(IMLInstruction* imlInstruction, bool indexed
 		if (imlInstruction->op_storeLoad.flags2.notExpanded)
 		{
 			// value is already in single format
-			fmov(TEMP_GPR2.WReg, dataSReg);
+			rev32(VReg8B(TEMP_FPR_ID), VReg8B(dataSReg.getIdx()));
+			str(TEMP_FPR.SReg, AdrExt(MEM_BASE_REG, calcEffectiveAddress(memReg, memOffset, indexed, indexReg), ExtMod::UXTW));
+			return true;
 		}
 		else if (mode == PPCREC_FPR_ST_MODE_SINGLE_FTZ)
 		{
 			fcvt(TEMP_FPR.SReg, dataDReg);
-			fmov(TEMP_GPR2.WReg, TEMP_FPR.SReg);
+			rev32(VReg8B(TEMP_FPR_ID), VReg8B(TEMP_FPR_ID));
+			str(TEMP_FPR.SReg, AdrExt(MEM_BASE_REG, calcEffectiveAddress(memReg, memOffset, indexed, indexReg), ExtMod::UXTW));
+			return true;
 		}
 		else
 		{
@@ -1256,29 +1305,18 @@ bool AArch64GenContext_t::fpr_store(IMLInstruction* imlInstruction, bool indexed
 				b(done);
 			});
 		}
-		add_imm(TEMP_GPR1.WReg, memReg, memOffset, TEMP_GPR1.WReg);
-		if (indexed)
-			add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, indexReg);
 		rev(TEMP_GPR2.WReg, TEMP_GPR2.WReg);
-		str(TEMP_GPR2.WReg, AdrExt(MEM_BASE_REG, TEMP_GPR1.WReg, ExtMod::UXTW));
+		str(TEMP_GPR2.WReg, AdrExt(MEM_BASE_REG, calcEffectiveAddress(memReg, memOffset, indexed, indexReg), ExtMod::UXTW));
 	}
 	else if (mode == PPCREC_FPR_ST_MODE_DOUBLE)
 	{
-		add_imm(TEMP_GPR1.WReg, memReg, memOffset, TEMP_GPR1.WReg);
-		if (indexed)
-			add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, indexReg);
-		fmov(TEMP_GPR2.XReg, dataDReg);
-		rev(TEMP_GPR2.XReg, TEMP_GPR2.XReg);
-		str(TEMP_GPR2.XReg, AdrExt(MEM_BASE_REG, TEMP_GPR1.WReg, ExtMod::UXTW));
+		rev64(VReg8B(TEMP_FPR_ID), VReg8B(dataDReg.getIdx()));
+		str(TEMP_FPR.DReg, AdrExt(MEM_BASE_REG, calcEffectiveAddress(memReg, memOffset, indexed, indexReg), ExtMod::UXTW));
 	}
 	else if (mode == PPCREC_FPR_ST_MODE_UI32_FROM_PS0)
 	{
-		add_imm(TEMP_GPR1.WReg, memReg, memOffset, TEMP_GPR1.WReg);
-		if (indexed)
-			add(TEMP_GPR1.WReg, TEMP_GPR1.WReg, indexReg);
-		fmov(TEMP_GPR2.WReg, dataSReg);
-		rev(TEMP_GPR2.WReg, TEMP_GPR2.WReg);
-		str(TEMP_GPR2.WReg, AdrExt(MEM_BASE_REG, TEMP_GPR1.WReg, ExtMod::UXTW));
+		rev32(VReg8B(TEMP_FPR_ID), VReg8B(dataSReg.getIdx()));
+		str(TEMP_FPR.SReg, AdrExt(MEM_BASE_REG, calcEffectiveAddress(memReg, memOffset, indexed, indexReg), ExtMod::UXTW));
 	}
 	else
 	{

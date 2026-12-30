@@ -219,6 +219,12 @@ void VulkanRenderer::DetermineVendor()
 	if(driverId == VK_DRIVER_ID_MESA_RADV || driverId == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA)
 		m_vendor = GfxVendor::Mesa;
 
+	m_featureControl.optimizeForTileBasedGPU = driverId == VK_DRIVER_ID_MESA_PANVK || driverId == VK_DRIVER_ID_ARM_PROPRIETARY;
+	if (const char* tilerOptEnv = getenv("CEMU_VK_TILER_OPT")) // override for testing, 0 or 1
+		m_featureControl.optimizeForTileBasedGPU = tilerOptEnv[0] == '1';
+	if (m_featureControl.optimizeForTileBasedGPU)
+		cemuLog_log(LogType::Force, "Vulkan: Using optimizations for tile-based GPUs");
+
 	cemuLog_log(LogType::Force, "Using GPU: {}", properties.properties.deviceName);
 
 	if (m_featureControl.deviceExtensions.driver_properties)
@@ -1746,6 +1752,16 @@ void VulkanRenderer::CreateCommandBuffers()
 		throw std::runtime_error(fmt::format("Failed to allocate command buffers: {}", result));
 	}
 
+	if (m_featureControl.optimizeForTileBasedGPU)
+	{
+		const VkResult uploadResult = vkAllocateCommandBuffers(m_logicalDevice, &allocInfo, m_uploadCommandBuffers.data());
+		if (uploadResult != VK_SUCCESS)
+		{
+			cemuLog_log(LogType::Force, "Failed to allocate upload command buffers: {}", uploadResult);
+			throw std::runtime_error(fmt::format("Failed to allocate upload command buffers: {}", uploadResult));
+		}
+	}
+
 	for (auto& semItr : m_commandBufferSemaphores)
 	{
 		VkSemaphoreCreateInfo info = {};
@@ -2260,8 +2276,24 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 
 	VkSubmitInfo submitInfo = {};
 	submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-	submitInfo.commandBufferCount = 1;
-	submitInfo.pCommandBuffers = &m_state.currentCommandBuffer;
+	VkCommandBuffer submitCmdBuffers[2];
+	submitInfo.commandBufferCount = 0;
+	submitInfo.pCommandBuffers = submitCmdBuffers;
+	if (m_uploadCommandBufferActive)
+	{
+		VkCommandBuffer uploadCmdBuffer = m_uploadCommandBuffers[m_commandBufferIndex];
+		// make the uploaded data visible to the main command buffer
+		VkMemoryBarrier memoryBarrier{};
+		memoryBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		memoryBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		memoryBarrier.dstAccessMask = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		vkCmdPipelineBarrier(uploadCmdBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | m_graphicsShaderStageMask | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
+		vkEndCommandBuffer(uploadCmdBuffer);
+		submitCmdBuffers[submitInfo.commandBufferCount++] = uploadCmdBuffer;
+		m_uploadCommandBufferActive = false;
+	}
+	submitCmdBuffers[submitInfo.commandBufferCount++] = m_state.currentCommandBuffer;
+	std::fill(m_bufferCacheUsedPages.begin(), m_bufferCacheUsedPages.end(), 0);
 
 	// signal current command buffer semaphore
 	VkSemaphore signalSemArray[2];
@@ -3270,7 +3302,8 @@ void VulkanRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutpu
 	VkMemoryBarrier memoryBarrier{};
 	memoryBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 	VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-	VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | m_graphicsShaderStageMask;
+	// the output shaders only sample the texture in the fragment stage
+	VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | (m_featureControl.optimizeForTileBasedGPU ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : m_graphicsShaderStageMask);
 	memoryBarrier.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 	memoryBarrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
 	vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStage, dstStage, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
@@ -3850,6 +3883,7 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 	VkBuffer buffer = m_bufferCache;
 	for (auto& binding : bindings)
 	{
+		bufferCache_markRangeUsed(binding.bindOffset, binding.bindSize);
 		if (m_state.currentVertexBinding[binding.index].offset == binding.bindOffset)
 			continue;
 		m_state.currentVertexBinding[binding.index].offset = binding.bindOffset;
@@ -3892,6 +3926,7 @@ void VulkanRenderer::buffer_bindUniformBuffer(LatteConst::ShaderType shaderType,
 {
 	cemu_assert_debug(!m_useHostMemoryForCache);
 	cemu_assert_debug(bufferIndex < 16);
+	bufferCache_markRangeUsed(offset, size);
 	switch (shaderType)
 	{
 	case LatteConst::ShaderType::Vertex:
@@ -3927,10 +3962,91 @@ void VulkanRenderer::bufferCache_init(const sint32 bufferSize)
 	*/
 	if(!m_useHostMemoryForCache)
 		memoryManager->CreateBuffer(bufferSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0, m_bufferCache, m_bufferCacheMemory);
+	if (m_featureControl.optimizeForTileBasedGPU)
+		m_bufferCacheUsedPages.assign(((size_t)bufferSize >> BUFFER_CACHE_TRACKING_PAGE_BITS) / 64 + 1, 0);
+}
+
+void VulkanRenderer::bufferCache_markRangeUsed(uint32 offset, uint32 size)
+{
+	if (m_bufferCacheUsedPages.empty() || size == 0)
+		return;
+	const uint32 firstPage = offset >> BUFFER_CACHE_TRACKING_PAGE_BITS;
+	const uint32 lastPage = (offset + size - 1) >> BUFFER_CACHE_TRACKING_PAGE_BITS;
+	const size_t lastWord = std::min<size_t>(lastPage / 64, m_bufferCacheUsedPages.size() - 1);
+	for (size_t i = firstPage / 64; i <= lastWord; i++)
+	{
+		uint64 mask = ~0ull;
+		if (i == firstPage / 64)
+			mask &= ~0ull << (firstPage % 64);
+		if (i == lastPage / 64)
+			mask &= ~0ull >> (63 - (lastPage % 64));
+		m_bufferCacheUsedPages[i] |= mask;
+	}
+}
+
+bool VulkanRenderer::bufferCache_isRangeUsed(uint32 offset, uint32 size) const
+{
+	if (m_bufferCacheUsedPages.empty() || size == 0)
+		return true;
+	const uint32 firstPage = offset >> BUFFER_CACHE_TRACKING_PAGE_BITS;
+	const uint32 lastPage = (offset + size - 1) >> BUFFER_CACHE_TRACKING_PAGE_BITS;
+	if (lastPage / 64 >= m_bufferCacheUsedPages.size())
+		return true;
+	for (size_t i = firstPage / 64; i <= lastPage / 64; i++)
+	{
+		uint64 mask = ~0ull;
+		if (i == firstPage / 64)
+			mask &= ~0ull << (firstPage % 64);
+		if (i == lastPage / 64)
+			mask &= ~0ull >> (63 - (lastPage % 64));
+		if (m_bufferCacheUsedPages[i] & mask)
+			return true;
+	}
+	return false;
+}
+
+// upload data in a separate command buffer which executes before the current one
+// only valid if the current command buffer has not accessed the destination range yet
+void VulkanRenderer::bufferCache_uploadBeforeCurrentCommandBuffer(uint8* buffer, uint32 size, uint32 bufferOffset)
+{
+	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
+	auto uploadResv = vkMemAllocator.AllocateBufferMemory(size, 256);
+	memcpy(uploadResv.memPtr, buffer, size);
+	vkMemAllocator.FlushReservation(uploadResv);
+
+	VkCommandBuffer uploadCmdBuffer = m_uploadCommandBuffers[m_commandBufferIndex];
+	if (!m_uploadCommandBufferActive)
+	{
+		// no barrier needed at the start, submissions already wait for the previous command buffer via semaphore
+		vkResetCommandBuffer(uploadCmdBuffer, 0);
+		VkCommandBufferBeginInfo beginInfo{};
+		beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+		beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+		vkBeginCommandBuffer(uploadCmdBuffer, &beginInfo);
+		m_uploadCommandBufferActive = true;
+	}
+
+	VkBufferCopy region;
+	region.srcOffset = uploadResv.bufferOffset;
+	region.dstOffset = bufferOffset;
+	region.size = size;
+	vkCmdCopyBuffer(uploadCmdBuffer, uploadResv.vkBuffer, m_bufferCache, 1, &region);
 }
 
 void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset)
 {
+	if (m_featureControl.optimizeForTileBasedGPU)
+	{
+		const bool isRangeUsed = bufferCache_isRangeUsed(bufferOffset, size);
+		// always mark the range, a second upload to the same range has to be ordered after this one
+		bufferCache_markRangeUsed(bufferOffset, size);
+		if (!isRangeUsed)
+		{
+			bufferCache_uploadBeforeCurrentCommandBuffer(buffer, size, bufferOffset);
+			return;
+		}
+	}
+
 	draw_endRenderPass();
 
 	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
@@ -3957,6 +4073,8 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size)
 {
 	cemu_assert_debug(!m_useHostMemoryForCache);
+	bufferCache_markRangeUsed(srcOffset, size);
+	bufferCache_markRangeUsed(dstOffset, size);
 	draw_endRenderPass();
 
 	barrier_sequentializeTransfer();
@@ -3985,7 +4103,10 @@ void VulkanRenderer::bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uin
 		dstOffset -= m_importedMemBaseAddress;
 	}
 	else
+	{
 		dstBuffer = m_bufferCache;
+		bufferCache_markRangeUsed(dstOffset, size);
+	}
 
 	barrier_bufferRange<BUFFER_SHADER_WRITE, TRANSFER_READ,
 		ANY_TRANSFER | BUFFER_SHADER_READ, TRANSFER_WRITE>(

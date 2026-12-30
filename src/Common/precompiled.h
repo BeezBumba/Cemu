@@ -347,7 +347,8 @@ FORCE_INLINE int BSF(uint32 v) // returns index of first bit set, counting from 
 
 inline void _mm_pause()
 {
-    asm volatile("yield");
+    // yield is a nop on most cores (including Cortex-A76), isb actually stalls for a comparable duration to x86 pause
+    asm volatile("isb");
 }
 
 inline uint64 __rdtsc()

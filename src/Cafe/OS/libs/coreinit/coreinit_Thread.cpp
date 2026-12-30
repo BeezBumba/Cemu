@@ -16,7 +16,7 @@
 
 #include "util/helpers/helpers.h"
 
-#ifdef __arm64__
+#if defined(__arm64__) || defined(__aarch64__)
 #if defined(__clang__)
 #include <arm_acle.h>
 #elif defined(_MSC_VER)
@@ -28,7 +28,7 @@ static void ConfigureHostFloatingPointEnvironment()
 {
 #if defined(ARCH_X86_64)
 	_mm_setcsr(_mm_getcsr() | 0x8000);
-#elif defined(__arm64__)
+#elif defined(__arm64__) || defined(__aarch64__) // __arm64__ is only defined by Apple compilers
 	// enable flush-to-zero and preserve NaN signs and payloads (FZ=1, DN=0)
 #if defined(__clang__)
 	__arm_wsr64("fpcr", (__arm_rsr64("fpcr") | (1 << 24)) & ~(1 << 25));
@@ -1373,6 +1373,8 @@ namespace coreinit
 			std::lock_guard schedulerThreadIdsLockGuard(g_schedulerThreadIdsLock);
 			g_schedulerThreadIds.emplace_back(tid);
 		}
+		if (g_isMulticoreMode)
+			PinCurrentThreadToFastCores(4); // 3 PPC cores + Latte thread
 #endif
 
 		t_schedulerFiber = Fiber::PrepareCurrentThread();

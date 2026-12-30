@@ -207,6 +207,10 @@ int Latte_ThreadEntry()
 		if (Latte_GetStopSignal())
 			LatteThread_Exit();
 	}
+#if BOOST_OS_LINUX
+	// done this late so that the shader and pipeline compiler threads created during init don't inherit the restriction
+	PinCurrentThreadToFastCores(4); // 3 PPC cores + this thread
+#endif
 	LatteCP_ProcessRingbuffer();
 	cemu_assert_debug(false); // should never reach
 	return 0;
