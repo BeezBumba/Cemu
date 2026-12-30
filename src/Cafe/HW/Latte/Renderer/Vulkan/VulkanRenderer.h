@@ -338,7 +338,7 @@ public:
 	void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) override;
 	void bufferCache_uploadBeforeCurrentCommandBuffer(uint8* buffer, uint32 size, uint32 bufferOffset);
 	void bufferCache_markRangeUsed(uint32 offset, uint32 size);
-	bool bufferCache_isRangeUsed(uint32 offset, uint32 size) const;
+	uint32 bufferCache_getLastUse(uint32 offset, uint32 size) const;
 
 	void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) override;
 	void buffer_bindVertexStrideWorkaroundBuffer(VkBuffer fixedBuffer, uint32 offset, uint32 bufferIndex, uint32 size);
@@ -499,6 +499,7 @@ private:
 		bool usingDebugMarkerTool{ false }; // validation layer or other tool capable of handling debug markers is used
 		bool usingTracingTool{ false }; // frame debugger or other API replaying tool is used
 		bool disableMultithreadedCompilation{ false }; // for old nvidia drivers
+		bool overlapSubmits{ false }; // allow vertex work to overlap with fragment work of previously submitted command buffers. Requires optimizeForTileBasedGPU
 		bool optimizeForTileBasedGPU{ false }; // avoid renderpass splits and fragment->vertex dependencies, both are very expensive on tile-based GPUs
 
 	}m_featureControl{};
@@ -634,10 +635,11 @@ private:
 	// buffer cache (attributes, uniforms and streamout)
 	VkBuffer m_bufferCache = VK_NULL_HANDLE;
 	VkDeviceMemory m_bufferCacheMemory = VK_NULL_HANDLE;
-	// tracks which parts of the buffer cache are accessed by the current command buffer (one bit per page, only used if optimizeForTileBasedGPU is set)
-	// uploads to untouched pages can be executed ahead of the command buffer and thus don't have to interrupt the active renderpass
+	uint8* m_bufferCacheMappedPtr{}; // only set if overlapSubmits is enabled and the memory is host visible and coherent
+	// tracks which command buffer last accessed each page of the buffer cache (command buffer id + 1, zero if never used. Only used if optimizeForTileBasedGPU is set)
+	// uploads to pages not accessed by the current command buffer can be executed ahead of it and thus don't have to interrupt the active renderpass
 	static constexpr uint32 BUFFER_CACHE_TRACKING_PAGE_BITS = 10;
-	std::vector<uint64> m_bufferCacheUsedPages;
+	std::vector<uint32> m_bufferCachePageLastUse;
 
 	// texture readback
 	VkBuffer m_textureReadbackBuffer = VK_NULL_HANDLE;
@@ -694,6 +696,13 @@ private:
 
 	uint32 m_recordedDrawcalls{}; // number of drawcalls recorded into current command buffer
 	uint32 m_submitThreshold{}; // submit current buffer if recordedDrawcalls exceeds this number
+	static constexpr uint32 DEFAULT_SUBMIT_THRESHOLD = 300;
+	bool m_submitSoonRequested{}; // set if something is waiting for the result of the current command buffer
+	bool m_submitAtRenderPassEnd{}; // threshold was reached, submit as soon as the active renderpass ends. Only used if overlapSubmits is set
+	bool m_fullSyncOnNextSubmit{}; // the current command buffer accesses buffers with untracked vertex stage dependencies (streamout). Only used if overlapSubmits is set
+	size_t m_uniformRingbufIndexAtBegin{}; // write index of the uniform ringbuffer when the current command buffer was started
+	void submit_beginBarrier(VkCommandBuffer commandBuffer, bool includeVertexStages);
+	bool submit_canDeferToRenderPassEnd() const;
 	bool m_submitOnIdle{}; // submit current buffer if Latte command processor goes into idle state (no more commands or waiting for externally signaled condition)
 
 	// drawcall handling

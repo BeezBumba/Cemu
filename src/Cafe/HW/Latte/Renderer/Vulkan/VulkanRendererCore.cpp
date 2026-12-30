@@ -1510,6 +1510,10 @@ void VulkanRenderer::draw_beginSequence()
 	// apply render target
 	LatteMRT::ApplyCurrentState();
 
+	// submit delayed command buffer if the renderpass is about to change
+	if (m_submitAtRenderPassEnd && m_state.activeRenderpassFBO != m_state.activeFBO)
+		SubmitCommandBuffer();
+
 	// viewport and scissor box
 	LatteRenderTarget_updateViewport();
 	LatteRenderTarget_updateScissorBox();
@@ -1997,7 +2001,10 @@ void VulkanRenderer::draw_endSequence()
 	m_recordedDrawcalls++;
 	if (m_recordedDrawcalls >= m_submitThreshold || hasReadback)
 	{
-		SubmitCommandBuffer();
+		if (!hasReadback && submit_canDeferToRenderPassEnd())
+			m_submitAtRenderPassEnd = true;
+		else
+			SubmitCommandBuffer();
 	}
 }
 
