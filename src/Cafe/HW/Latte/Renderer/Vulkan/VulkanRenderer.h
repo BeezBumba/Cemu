@@ -620,7 +620,7 @@ private:
 	std::array<uint32, (size_t)RenderPassEndReason::Count> m_renderPassStats{};
 	struct
 	{
-		uint32 merged; // number of avoided target changes
+		uint32 merged; // number of merged draw sequences, higher than the number of avoided renderpass splits
 		// not merged because of:
 		uint32 differentSize;
 		uint32 differentTargets; // both renderpasses have attachments at the same slot, but they aren't the same
@@ -628,6 +628,8 @@ private:
 		uint32 sampled; // the draw reads an attachment of the active renderpass or a texture with pending writes
 		uint32 pipelineNotReady;
 	}m_renderPassMergeStats{};
+	std::map<std::string, uint32> m_textureCopyStats; // only used if m_renderPassStatsEnabled is set
+	uint32 m_textureCopyStatsLogCount{};
 	void sync_RenderPassLoadTextures(CachedFBOVk* fboVk);
 	void sync_RenderPassStoreTextures(CachedFBOVk* fboVk);
 
@@ -1039,6 +1041,38 @@ private:
 		barrier_image<TSrcSyncOp, TDstSyncOp>(imageVk, subresourceRange, vkTexture->GetImageLayout(subresourceRange), newLayout);
 
 		vkTexture->SetImageLayout(subresourceRange, newLayout);
+	}
+
+	// combined barrier for the source and destination image of a copy. On tile-based GPUs every separate barrier stalls all queues
+	template<uint32 TSrcSyncOpA, uint32 TSrcSyncOpB, uint32 TDstSyncOp>
+	void barrier_imagePair(LatteTextureVk* textureA, const VkImageSubresourceLayers& layersA, VkImageLayout newLayoutA, LatteTextureVk* textureB, const VkImageSubresourceLayers& layersB, VkImageLayout newLayoutB)
+	{
+		cemu_assert_debug(textureA != textureB);
+		VkPipelineStageFlags srcStagesA = 0;
+		VkPipelineStageFlags srcStagesB = 0;
+		VkPipelineStageFlags dstStages = 0;
+		VkImageMemoryBarrier barriers[2]{};
+		barrier_calcStageAndMask<TSrcSyncOpA>(srcStagesA, barriers[0].srcAccessMask);
+		barrier_calcStageAndMask<TSrcSyncOpB>(srcStagesB, barriers[1].srcAccessMask);
+		auto initBarrier = [&](VkImageMemoryBarrier& barrier, LatteTextureVk* texture, const VkImageSubresourceLayers& layers, VkImageLayout newLayout)
+		{
+			barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier_calcStageAndMask<TDstSyncOp>(dstStages, barrier.dstAccessMask);
+			barrier.image = texture->GetImageObj()->m_image;
+			barrier.subresourceRange.aspectMask = layers.aspectMask;
+			barrier.subresourceRange.baseArrayLayer = layers.baseArrayLayer;
+			barrier.subresourceRange.layerCount = layers.layerCount;
+			barrier.subresourceRange.baseMipLevel = layers.mipLevel;
+			barrier.subresourceRange.levelCount = 1;
+			barrier.oldLayout = texture->GetImageLayout(barrier.subresourceRange);
+			barrier.newLayout = newLayout;
+			texture->SetImageLayout(barrier.subresourceRange, newLayout);
+		};
+		initBarrier(barriers[0], textureA, layersA, newLayoutA);
+		initBarrier(barriers[1], textureB, layersB, newLayoutB);
+		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStagesA | srcStagesB, dstStages, 0, 0, nullptr, 0, nullptr, 2, barriers);
 	}
 
 

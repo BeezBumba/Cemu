@@ -1489,10 +1489,25 @@ void VulkanRenderer::renderPassStats_endFrame()
 		(float)relocStats.nodeTooLarge / LOG_INTERVAL, (float)relocStats.pendingModification / LOG_INTERVAL, (float)relocStats.outOfMemory / LOG_INTERVAL);
 	relocStats = {};
 	auto& mergeStats = m_renderPassMergeStats;
-	cemuLog_log(LogType::Force, "Target changes per frame: avoided: {:.1f}, different size: {:.1f}, different targets: {:.1f}, additional targets: {:.1f}, sampled: {:.1f}, pipeline not ready: {:.1f}",
+	cemuLog_log(LogType::Force, "Target changes per frame: merged draw sequences: {:.1f}, different size: {:.1f}, different targets: {:.1f}, additional targets: {:.1f}, sampled: {:.1f}, pipeline not ready: {:.1f}",
 		(float)mergeStats.merged / LOG_INTERVAL, (float)mergeStats.differentSize / LOG_INTERVAL, (float)mergeStats.differentTargets / LOG_INTERVAL,
 		(float)mergeStats.additionalTargets / LOG_INTERVAL, (float)mergeStats.sampled / LOG_INTERVAL, (float)mergeStats.pipelineNotReady / LOG_INTERVAL);
 	mergeStats = {};
+	// most frequent texture copies
+	std::vector<std::pair<std::string, uint32>> copies(m_textureCopyStats.begin(), m_textureCopyStats.end());
+	std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+	uint32 totalCopies = 0;
+	for (auto& copy : copies)
+		totalCopies += copy.second;
+	cemuLog_log(LogType::Force, "Texture copies per frame: {:.1f}, {} different", (float)totalCopies / LOG_INTERVAL, copies.size());
+	if (copies.size() > 80)
+		copies.resize(80);
+	if (++m_textureCopyStatsLogCount % 5 == 0) // the list is long, don't log it every time
+	{
+		for (auto& copy : copies)
+			cemuLog_log(LogType::Force, "  {:.1f}x {}", (float)copy.second / LOG_INTERVAL, copy.first);
+	}
+	m_textureCopyStats.clear();
 	m_renderPassStats = {};
 	m_renderPassStatsFrames = 0;
 }
