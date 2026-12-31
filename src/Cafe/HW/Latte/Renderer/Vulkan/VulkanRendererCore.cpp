@@ -1366,6 +1366,11 @@ void VulkanRenderer::renderPassStats_endFrame()
 			text += fmt::format(", {}: {:.1f}", s_reasonNames[i], (float)m_renderPassStats[i] / LOG_INTERVAL);
 	}
 	cemuLog_log(LogType::Force, "Renderpasses per frame: {:.1f}{}", (float)total / LOG_INTERVAL, text);
+	auto& relocStats = g_bufferCacheRelocationStats;
+	cemuLog_log(LogType::Force, "Updates of buffers in use per frame: relocated: {:.1f}, streamout page: {:.1f}, streamout node: {:.1f}, too large: {:.1f}, pending modification: {:.1f}, out of memory: {:.1f}",
+		(float)relocStats.relocated / LOG_INTERVAL, (float)relocStats.streamoutPage / LOG_INTERVAL, (float)relocStats.streamoutNode / LOG_INTERVAL,
+		(float)relocStats.nodeTooLarge / LOG_INTERVAL, (float)relocStats.pendingModification / LOG_INTERVAL, (float)relocStats.outOfMemory / LOG_INTERVAL);
+	relocStats = {};
 	m_renderPassStats = {};
 	m_renderPassStatsFrames = 0;
 }
