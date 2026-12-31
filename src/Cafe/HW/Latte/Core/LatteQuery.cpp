@@ -63,6 +63,11 @@ void LatteQuery_finishGX2Query(LatteGX2QueryInformation* gx2Query)
 	*(uint64*)(queryObjectData + 8) = 0; // overwrites the 'OCPU' magic constant letting GX2QueryGetOcclusionResult know that the query is finished (for CPU queries)
 }
 
+bool LatteQuery_HasQueriesInFlight()
+{
+	return !list_queriesInFlight.empty();
+}
+
 void LatteQuery_UpdateFinishedQueries()
 {
 	g_renderer->occlusionQuery_updateState();

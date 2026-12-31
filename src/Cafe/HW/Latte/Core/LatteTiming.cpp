@@ -1,4 +1,5 @@
 #include "Cafe/HW/Latte/Core/Latte.h"
+#include "Cafe/HW/Latte/Renderer/Renderer.h"
 #include "Cafe/OS/libs/gx2/GX2_Event.h"
 #ifdef ENABLE_VULKAN
 #include "Cafe/HW/Latte/Renderer/Vulkan/VsyncDriver.h"
@@ -152,6 +153,22 @@ void LatteTiming_NotifyHostVSync()
 	LatteTiming_signalVsync();
 }
 
+// check for finished queries and readbacks in between vsync events
+// otherwise a game which waits for the result can be stalled for up to a full vsync period
+static void LatteTiming_PollGPUResults(HRTick currentTimer)
+{
+	static HRTick s_nextPoll = 0;
+	if (currentTimer < s_nextPoll)
+		return;
+	s_nextPoll = currentTimer + HighResolutionTimer::getFrequency() / 4000; // 0.25ms
+	if (g_renderer->GetType() != RendererAPI::Vulkan)
+		return;
+	if (!LatteQuery_HasQueriesInFlight() && !LatteTextureReadback_HasActiveTransfers())
+		return;
+	LatteQuery_UpdateFinishedQueries(); // also updates the state of submitted command buffers
+	LatteTextureReadback_UpdateFinishedTransfers(false);
+}
+
 // handle timed vsync event
 void LatteTiming_HandleTimedVsync()
 {
@@ -174,4 +191,6 @@ void LatteTiming_HandleTimedVsync()
 		else	
 			LatteGPUState.timer_nextVSync += vsyncTime;
 	}
+	else
+		LatteTiming_PollGPUResults(currentTimer);
 }
