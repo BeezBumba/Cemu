@@ -164,7 +164,7 @@ PipelineInfo* VulkanRenderer::draw_getCachedPipeline()
 	const auto pixelShader = LatteSHRC_GetActivePixelShader();
 	auto cachedFboVk = (CachedFBOVk*)m_state.activeFBO;
 
-	const uint64 stateHash = draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew);
+	const uint64 stateHash = draw_calculateMergedPipelineHash(draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew));
 
 	const auto innerit = it->second.find(stateHash);
 	if (innerit == it->second.cend())
@@ -240,7 +240,7 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 	auto cachedFboVk = (CachedFBOVk*)m_state.activeFBO;
 
 	uint64 minimalStateHash = draw_calculateMinimalGraphicsPipelineHash(fetchShader, LatteGPUState.contextNew);
-	uint64 pipelineHash = draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew);
+	uint64 pipelineHash = draw_calculateMergedPipelineHash(draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew));
 
 	// create PipelineInfo
 	auto vkFBO = (CachedFBOVk*)(VulkanRenderer::GetInstance()->m_state.activeFBO);
@@ -256,12 +256,16 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 	PipelineCompiler* pipelineCompiler = new PipelineCompiler();
 
 	bool requiresRobustBufferAccess = PipelineCompiler::CalcRobustBufferAccessRequirement(vertexShader, pixelShader, geometryShader);
+	pipelineCompiler->m_blockedColorAttachmentMask = m_state.mergedBlockedColorMask;
 	pipelineCompiler->InitFromCurrentGPUState(pipelineInfo, LatteGPUState.contextNew, vkFBO->GetRenderPassObj(), requiresRobustBufferAccess);
-	pipelineCompiler->TrackAsCached(vsBaseHash, pipelineHash);
+	if (!m_state.isMergedDraw) // the cache recreates the attachments from GPU registers, which doesn't work for merged draws
+		pipelineCompiler->TrackAsCached(vsBaseHash, pipelineHash);
 
 	// use heuristics based on parameter patterns to determine if the current drawcall is essential (non-skipable)
 	bool allowAsyncCompile = false;
-	if (GetConfig().async_compile)
+	if (m_state.isMergedDraw)
+		allowAsyncCompile = true; // draws are not skipped, until the pipeline is ready they use a separate renderpass
+	else if (GetConfig().async_compile)
 		allowAsyncCompile = IsAsyncPipelineAllowed(indexCount);
 
 	if (allowAsyncCompile)
@@ -313,6 +317,93 @@ PipelineInfo* VulkanRenderer::draw_getOrCreateGraphicsPipeline(uint32 indexCount
 	//draw_debugPipelineHashState();
 
 	return draw_createGraphicsPipeline(indexCount);
+}
+
+uint64 VulkanRenderer::draw_calculateMergedPipelineHash(uint64 pipelineHash) const
+{
+	if (!m_state.isMergedDraw)
+		return pipelineHash;
+	return std::rotl<uint64>(pipelineHash, 11) + 0x9E3779B97F4A7C15ull * (uint64)(m_state.mergedBlockedColorMask + 1);
+}
+
+// games often toggle individual render targets or the depth test in between draws, which changes the FBO
+// if the draw only needs a subset of the attachments of the active renderpass then we can stay in it and block writes to the other attachments
+// returns nullptr if merging isn't possible
+PipelineInfo* VulkanRenderer::draw_tryMergeIntoActiveRenderPass(uint32 indexCount)
+{
+	CachedFBOVk* drawFBO = m_state.activeFBO;
+	CachedFBOVk* passFBO = m_state.activeRenderpassFBO;
+	if (!m_featureControl.optimizeForTileBasedGPU || !drawFBO || !passFBO || drawFBO == passFBO || m_state.activeRenderpassFBODeleted)
+		return nullptr;
+	if (drawFBO->GetExtend().width != passFBO->GetExtend().width || drawFBO->GetExtend().height != passFBO->GetExtend().height)
+		return nullptr;
+	// compare attachments
+	boost::container::static_vector<LatteTexture*, 9> unusedAttachments; // attachments which are only used by the renderpass
+	uint8 blockedColorMask = 0;
+	for (uint32 i = 0; i < 8; i++)
+	{
+		LatteTextureView* drawView = drawFBO->colorBuffer[i].texture;
+		LatteTextureView* passView = passFBO->colorBuffer[i].texture;
+		if (drawView == passView)
+			continue;
+		if (drawView)
+			return nullptr; // not an attachment of the active renderpass
+		blockedColorMask |= (1 << i);
+		unusedAttachments.emplace_back(passView->baseTexture);
+	}
+	if (drawFBO->depthBuffer.texture != passFBO->depthBuffer.texture)
+	{
+		// also not possible if the depth buffer was detached even though depth or stencil test is enabled
+		if (drawFBO->depthBuffer.texture || LatteMRT::GetActiveDepthBufferMask(LatteGPUState.contextNew))
+			return nullptr;
+		unusedAttachments.emplace_back(passFBO->depthBuffer.texture->baseTexture);
+	}
+	// the draw must not read any of the unused attachments or textures which require a barrier
+	auto canReadTextures = [&](LatteDecompilerShader* shader, uint32 textureUnitBase, uint64 syncedFlushIndex) -> bool
+	{
+		if (!shader)
+			return true;
+		const sint32 textureCount = shader->resourceMapping.getTextureCount();
+		for (sint32 i = 0; i < textureCount; i++)
+		{
+			LatteTextureViewVk* view = m_state.boundTexture[textureUnitBase + shader->resourceMapping.getRelativeTextureUnitFromRelativeBindingPoint(i)];
+			if (!view)
+				continue;
+			LatteTextureVk* texture = static_cast<LatteTextureVk*>(view->baseTexture);
+			if (texture->m_vkFlushIndex_write != 0 && texture->m_vkFlushIndex_write >= syncedFlushIndex) // 0 if never used as a render target
+				return false;
+			if (std::find(unusedAttachments.begin(), unusedAttachments.end(), view->baseTexture) != unusedAttachments.end())
+				return false;
+		}
+		return true;
+	};
+	const uint64 vertexSyncedIndex = std::min<uint64>(m_state.vertexStageSyncedFlushIndex, m_state.currentFlushIndex);
+	if (!canReadTextures(LatteSHRC_GetActiveVertexShader(), LATTE_CEMU_VS_TEX_UNIT_BASE, vertexSyncedIndex) ||
+		!canReadTextures(LatteSHRC_GetActiveGeometryShader(), LATTE_CEMU_GS_TEX_UNIT_BASE, vertexSyncedIndex) ||
+		!canReadTextures(LatteSHRC_GetActivePixelShader(), LATTE_CEMU_PS_TEX_UNIT_BASE, m_state.currentFlushIndex))
+		return nullptr;
+	// get pipeline which is compatible with the active renderpass
+	m_state.activeFBO = passFBO;
+	m_state.unmergedFBO = drawFBO;
+	m_state.isMergedDraw = true;
+	m_state.mergedBlockedColorMask = blockedColorMask;
+	PipelineInfo* pipelineInfo = draw_getOrCreateGraphicsPipeline(indexCount);
+	if (pipelineInfo->m_vkrObjPipeline->GetPipeline() == VK_NULL_HANDLE)
+	{
+		rendertarget_bindFramebufferObject(drawFBO); // also resets merge state
+		return nullptr;
+	}
+	return pipelineInfo;
+}
+
+PipelineInfo* VulkanRenderer::draw_getPipelineAndMergeRenderPass(uint32 indexCount)
+{
+	// undo the merge of the previous draw in this sequence, the conditions may have changed
+	if (m_state.isMergedDraw && m_state.unmergedFBO)
+		rendertarget_bindFramebufferObject(m_state.unmergedFBO);
+	if (PipelineInfo* pipelineInfo = draw_tryMergeIntoActiveRenderPass(indexCount))
+		return pipelineInfo;
+	return draw_getOrCreateGraphicsPipeline(indexCount);
 }
 
 Renderer::IndexAllocation VulkanRenderer::indexData_reserveIndexMemory(uint32 size)
@@ -1312,6 +1403,7 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 
 	m_state.activeRenderpassFBO = fboVk;
+	m_state.activeRenderpassFBODeleted = false;
 	if (UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.GetAspectMask() != m_state.feedbackLoopImageAspect)
 	{
 		m_state.feedbackLoopImageAspect = currentSelfDependencyInfo.GetAspectMask();
@@ -1637,7 +1729,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		LatteBufferCache_Sync(indexMax + baseVertex, baseInstance, instanceCount, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, stageUniformModifiedMask);
 	}
 
-	PipelineInfo* pipeline_info = draw_getOrCreateGraphicsPipeline(count);
+	PipelineInfo* pipeline_info = draw_getPipelineAndMergeRenderPass(count);
 	m_state.activePipelineInfo = pipeline_info;
 
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
@@ -1793,7 +1885,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	if (m_state.activePipelineInfo->minimalStateHash != draw_calculateMinimalGraphicsPipelineHash(vertexShader->compatibleFetchShader, LatteGPUState.contextNew)) [[unlikely]]
 	{
 		// pipeline changed
-		pipeline_info = draw_getOrCreateGraphicsPipeline(count);
+		pipeline_info = draw_getPipelineAndMergeRenderPass(count);
 		m_state.activePipelineInfo = pipeline_info;
 		// if the pipeline is changed then we also need to get the descriptor sets
 		draw_prepareDescriptorSets(pipeline_info, m_state.activeVertexDS, m_state.activePixelDS, m_state.activeGeometryDS);

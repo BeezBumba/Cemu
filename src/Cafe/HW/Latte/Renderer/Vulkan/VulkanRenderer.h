@@ -372,6 +372,10 @@ private:
 
 		// rendertarget
 		CachedFBOVk* activeFBO{}; // the FBO active for the emulated GPU
+		// if the current draw is merged into the active renderpass, then activeFBO is the FBO of that renderpass and these are set
+		CachedFBOVk* unmergedFBO{}; // the original FBO
+		bool isMergedDraw{};
+		uint8 mergedBlockedColorMask{}; // color attachments of activeFBO which are not part of the original FBO
 
 		// command buffer
 		VkCommandBuffer currentCommandBuffer{};
@@ -381,6 +385,7 @@ private:
 
 		// renderpass
 		CachedFBOVk* activeRenderpassFBO{}; // the FBO of the currently active Vulkan renderpass
+		bool activeRenderpassFBODeleted{};
 
 		// drawcall state
 		PipelineInfo* activePipelineInfo{ nullptr };
@@ -551,6 +556,9 @@ private:
 
 	// drawcall emulation
 	PipelineInfo* draw_createGraphicsPipeline(uint32 indexCount);
+	PipelineInfo* draw_getPipelineAndMergeRenderPass(uint32 indexCount);
+	PipelineInfo* draw_tryMergeIntoActiveRenderPass(uint32 indexCount);
+	uint64 draw_calculateMergedPipelineHash(uint64 pipelineHash) const;
 	PipelineInfo* draw_getOrCreateGraphicsPipeline(uint32 indexCount);
 
 	void draw_updateVkBlendConstants();
