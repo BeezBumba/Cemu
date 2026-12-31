@@ -2415,6 +2415,28 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 	m_uniformRingbufIndexAtBegin = m_uniformVarBufferWriteIndex;
 }
 
+// returns true if the GPU has finished all submitted work while there are recorded commands which it could already execute
+bool VulkanRenderer::submit_shouldSubmitEarly(bool splitsRenderPass)
+{
+	if (!m_featureControl.optimizeForTileBasedGPU || m_earlySubmitsInFrame >= EARLY_SUBMIT_MAX_PER_FRAME)
+		return false;
+	if (m_recordedDrawcalls < (splitsRenderPass ? EARLY_SUBMIT_MIN_DRAWS_IN_PASS : EARLY_SUBMIT_MIN_DRAWS))
+		return false;
+	if (m_commandBufferSyncIndex != m_commandBufferIndex)
+	{
+		// limit how often the fences are checked
+		const auto now = std::chrono::steady_clock::now();
+		if (now - m_earlySubmitLastCheck < std::chrono::microseconds(100))
+			return false;
+		m_earlySubmitLastCheck = now;
+		ProcessFinishedCommandBuffers();
+		if (m_commandBufferSyncIndex != m_commandBufferIndex)
+			return false;
+	}
+	m_earlySubmitsInFrame++;
+	return true;
+}
+
 // submit within next 10 drawcalls
 void VulkanRenderer::RequestSubmitSoon(bool canWaitForRenderPassEnd)
 {
@@ -3240,7 +3262,7 @@ void VulkanRenderer::Flush(bool waitIdle)
 
 void VulkanRenderer::NotifyLatteCommandProcessorIdle()
 {
-	if (m_submitOnIdle || m_submitAtRenderPassEnd)
+	if (m_submitOnIdle || m_submitAtRenderPassEnd || submit_shouldSubmitEarly(m_state.activeRenderpassFBO != nullptr))
 		SubmitCommandBuffer();
 }
 
@@ -3257,7 +3279,10 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 		SwapBuffer(false);
 
 	if(swapTV)
+	{
 		VulkanBenchmarkPrintResults();
+		m_earlySubmitsInFrame = 0;
+	}
 }
 
 void VulkanRenderer::ClearColorbuffer(bool padView)

@@ -558,6 +558,7 @@ private:
 	PipelineInfo* draw_createGraphicsPipeline(uint32 indexCount);
 	PipelineInfo* draw_getPipelineAndMergeRenderPass(uint32 indexCount);
 	PipelineInfo* draw_tryMergeIntoActiveRenderPass(uint32 indexCount);
+	bool draw_mayContinueActiveRenderPass() const;
 	uint64 draw_calculateMergedPipelineHash(uint64 pipelineHash) const;
 	PipelineInfo* draw_getOrCreateGraphicsPipeline(uint32 indexCount);
 
@@ -725,6 +726,13 @@ private:
 	size_t m_uniformRingbufIndexAtBegin{}; // write index of the uniform ringbuffer when the current command buffer was started
 	void submit_beginBarrier(VkCommandBuffer commandBuffer, bool includeVertexStages);
 	bool submit_canDeferToRenderPassEnd() const;
+	// early submits: if the GPU runs out of work then don't wait until the regular drawcall threshold is reached
+	static constexpr uint32 EARLY_SUBMIT_MIN_DRAWS = 32;
+	static constexpr uint32 EARLY_SUBMIT_MIN_DRAWS_IN_PASS = 128; // higher because it splits the renderpass
+	static constexpr uint32 EARLY_SUBMIT_MAX_PER_FRAME = 12;
+	uint32 m_earlySubmitsInFrame{};
+	std::chrono::steady_clock::time_point m_earlySubmitLastCheck{};
+	bool submit_shouldSubmitEarly(bool splitsRenderPass);
 	bool m_submitOnIdle{}; // submit current buffer if Latte command processor goes into idle state (no more commands or waiting for externally signaled condition)
 
 	// drawcall handling
