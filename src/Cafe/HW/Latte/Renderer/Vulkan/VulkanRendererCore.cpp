@@ -1282,6 +1282,7 @@ void VulkanRenderer::draw_setRenderPass()
 			m_state.feedbackLoopImageAspect = currentSelfDependencyInfo.GetAspectMask();
 			vkCmdSetAttachmentFeedbackLoopEnableEXT(m_state.currentCommandBuffer, currentSelfDependencyInfo.GetAspectMask());
 		}
+		occlusionQuery_resumeInRenderPass();
 		return;
 	}
 	draw_endRenderPass();
@@ -1321,12 +1322,14 @@ void VulkanRenderer::draw_setRenderPass()
 	vkObjFramebuffer->flagForCurrentCommandBuffer();
 
 	performanceMonitor.vk.numBeginRenderpassPerFrame.increment();
+	occlusionQuery_resumeInRenderPass();
 }
 
 void VulkanRenderer::draw_endRenderPass()
 {
 	if (!m_state.activeRenderpassFBO)
 		return;
+	occlusionQuery_suspendInRenderPass();
 	if (m_featureControl.deviceExtensions.dynamic_rendering)
 		vkCmdEndRenderingKHR(m_state.currentCommandBuffer);
 	else

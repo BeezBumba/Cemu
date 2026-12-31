@@ -221,7 +221,10 @@ void VulkanRenderer::DetermineVendor()
 
 	m_featureControl.optimizeForTileBasedGPU = driverId == VK_DRIVER_ID_MESA_PANVK || driverId == VK_DRIVER_ID_ARM_PROPRIETARY;
 	if (m_featureControl.optimizeForTileBasedGPU)
+	{
 		cemuLog_log(LogType::Force, "Vulkan: Using optimizations for tile-based GPUs");
+		m_featureControl.queriesInsideRenderPass = m_featureControl.deviceExtensions.host_query_reset;
+	}
 
 	cemuLog_log(LogType::Force, "Using GPU: {}", properties.properties.deviceName);
 
@@ -762,6 +765,15 @@ VulkanRenderer::VulkanRenderer() : Renderer(RendererAPI::Vulkan)
 		pipelineRobustnessFeature.pNext = deviceExtensionFeatures;
 		deviceExtensionFeatures = &pipelineRobustnessFeature;
 		pipelineRobustnessFeature.pipelineRobustness = VK_TRUE;
+	}
+	// enable VK_EXT_host_query_reset
+	VkPhysicalDeviceHostQueryResetFeaturesEXT hostQueryResetFeature{};
+	if (m_featureControl.queriesInsideRenderPass)
+	{
+		hostQueryResetFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES_EXT;
+		hostQueryResetFeature.pNext = deviceExtensionFeatures;
+		deviceExtensionFeatures = &hostQueryResetFeature;
+		hostQueryResetFeature.hostQueryReset = VK_TRUE;
 	}
 	// enable attachment feedback loop layout + dynamic state if both are supported
 	VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT attachmentFeedbackLoopLayoutFeature{};
@@ -1373,6 +1385,8 @@ VkDeviceCreateInfo VulkanRenderer::CreateDeviceCreateInfo(const std::vector<VkDe
 	}
 	if (m_featureControl.deviceExtensions.pipeline_robustness)
 		used_extensions.emplace_back(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
+	if (m_featureControl.queriesInsideRenderPass)
+		used_extensions.emplace_back(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
 	if (m_featureControl.deviceExtensions.vertex_attribute_divisor)
 		used_extensions.emplace_back(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
 	if (UseAttachmentFeedbackLoop())
@@ -1476,6 +1490,7 @@ bool VulkanRenderer::CheckDeviceExtensionSupport(const VkPhysicalDevice device, 
 	info.deviceExtensions.shader_float_controls = isExtensionAvailable(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
 	info.deviceExtensions.dynamic_rendering = false; // isExtensionAvailable(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
 	info.deviceExtensions.depth_clip_enable = isExtensionAvailable(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+	info.deviceExtensions.host_query_reset = isExtensionAvailable(VK_EXT_HOST_QUERY_RESET_EXTENSION_NAME);
 	info.deviceExtensions.pipeline_robustness = isExtensionAvailable(VK_EXT_PIPELINE_ROBUSTNESS_EXTENSION_NAME);
 	info.deviceExtensions.vertex_attribute_divisor = isExtensionAvailable(VK_KHR_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
 	info.deviceExtensions.attachment_feedback_loop_layout = isExtensionAvailable(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
@@ -2401,10 +2416,11 @@ void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphor
 }
 
 // submit within next 10 drawcalls
-void VulkanRenderer::RequestSubmitSoon()
+void VulkanRenderer::RequestSubmitSoon(bool canWaitForRenderPassEnd)
 {
 	m_submitThreshold = std::min(m_submitThreshold, m_recordedDrawcalls + 10);
-	m_submitSoonRequested = true;
+	if (!canWaitForRenderPassEnd)
+		m_submitSoonRequested = true;
 }
 
 // command buffer will be submitted when GPU has no more commands to process or when threshold is reached
