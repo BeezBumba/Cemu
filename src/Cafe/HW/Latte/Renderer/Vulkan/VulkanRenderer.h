@@ -250,7 +250,7 @@ public:
 	void ProcessFinishedCommandBuffers();
 	void WaitForNextFinishedCommandBuffer();
 	void SubmitCommandBuffer(VkSemaphore signalSemaphore = VK_NULL_HANDLE, VkSemaphore waitSemaphore = VK_NULL_HANDLE);
-	void RequestSubmitSoon();
+	void RequestSubmitSoon(bool canWaitForRenderPassEnd = false);
 	void RequestSubmitOnIdle();
 
 	// command buffer synchronization
@@ -475,6 +475,7 @@ private:
 			bool present_wait = false; // VK_KHR_present_wait
 			bool depth_clip_enable = false; // VK_EXT_depth_clip_enable
 			bool pipeline_robustness = false; // VK_EXT_pipeline_robustness
+			bool host_query_reset = false; // VK_EXT_host_query_reset
 			bool vertex_attribute_divisor = false; // VK_KHR_vertex_attribute_divisor (with supportsNonZeroFirstInstance, vertexAttributeInstanceRateDivisor and maxVertexAttribDivisor >= 0xFFFF)
 			bool attachment_feedback_loop_layout = false; // VK_EXT_attachment_feedback_loop_layout
 			bool attachment_feedback_loop_dynamic_state = false; // VK_EXT_attachment_feedback_loop_dynamic_state (this is forced to false if VK_EXT_attachment_feedback_loop_layout is not supported)
@@ -503,6 +504,7 @@ private:
 		bool usingTracingTool{ false }; // frame debugger or other API replaying tool is used
 		bool disableMultithreadedCompilation{ false }; // for old nvidia drivers
 		bool overlapSubmits{ false }; // allow vertex work to overlap with fragment work of previously submitted command buffers. Requires optimizeForTileBasedGPU
+		bool queriesInsideRenderPass{ false }; // dont split renderpasses for occlusion queries. Requires optimizeForTileBasedGPU and VK_EXT_host_query_reset
 		bool relocateBuffers{ false }; // move cached buffers instead of overwriting them while they are in use. Requires optimizeForTileBasedGPU
 		bool optimizeForTileBasedGPU{ false }; // avoid renderpass splits and fragment->vertex dependencies, both are very expensive on tile-based GPUs
 
@@ -608,6 +610,8 @@ private:
 	void occlusionQuery_updateState() override;
 	void occlusionQuery_notifyEndCommandBuffer();
 	void occlusionQuery_notifyBeginCommandBuffer();
+	void occlusionQuery_resumeInRenderPass(); // only used if queriesInsideRenderPass is set
+	void occlusionQuery_suspendInRenderPass();
 
 private:
 	std::vector<const char*> m_layerNames;
@@ -752,6 +756,7 @@ private:
 		uint64* ptrQueryResults;
 		bool requiresInvalidate{false};
 		std::vector<uint16> list_availableQueryIndices;
+		class LatteQueryObjectVk* activeQuery{}; // only used if queriesInsideRenderPass is set
 	}m_occlusionQueries;
 
 	// barrier
