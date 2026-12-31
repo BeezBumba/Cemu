@@ -59,7 +59,7 @@ void LatteQueryObjectVk::beginFragment()
 {
 	const bool insideRenderPass = m_rendererVk->m_featureControl.queriesInsideRenderPass;
 	if (!insideRenderPass)
-		m_rendererVk->draw_endRenderPass();
+		m_rendererVk->draw_endRenderPass(VulkanRenderer::RenderPassEndReason::Query);
 
 	handleFinishedFragments();
 	uint32 newQueryIndex = acquireQueryIndex();
@@ -110,7 +110,7 @@ void LatteQueryObjectVk::endFragment()
 		m_rendererVk->m_renderPassSplitSkipped = true;
 		return;
 	}
-	m_rendererVk->draw_endRenderPass();
+	m_rendererVk->draw_endRenderPass(VulkanRenderer::RenderPassEndReason::Query);
 
 	cemu_assert_debug(m_hasActiveFragment);
 	uint32 queryIndex = list_queryFragments.back().queryIndex;

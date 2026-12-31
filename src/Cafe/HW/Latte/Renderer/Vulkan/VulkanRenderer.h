@@ -557,7 +557,27 @@ private:
 	void draw_updateDepthBias(bool forceUpdate);
 
 	void draw_setRenderPass();
-	void draw_endRenderPass();
+	enum class RenderPassEndReason : uint8
+	{
+		Other,
+		TargetChange,
+		SelfDependency,
+		VertexTexture,
+		SplitSkipped,
+		BufferUpload,
+		BufferCopy,
+		Streamout,
+		Query,
+		SurfaceCopy,
+		TextureCopy,
+		TextureClear,
+		TextureUpload,
+		Readback,
+		Submit,
+		Count
+	};
+	void draw_endRenderPass(RenderPassEndReason reason = RenderPassEndReason::Other);
+	void renderPassStats_endFrame();
 
 	void draw_beginSequence() override;
 	void draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext) override;
@@ -579,6 +599,10 @@ private:
 	// PanVK exposes VK_EXT_attachment_feedback_loop_layout, but texture reads don't see attachment writes of the same renderpass
 	// so if a later drawcall samples an active attachment, the renderpass has to be split after all
 	bool m_renderPassSplitSkipped{};
+	// optional statistics about why renderpasses end, enabled with CEMU_VK_PASS_STATS=1
+	bool m_renderPassStatsEnabled{};
+	uint32 m_renderPassStatsFrames{};
+	std::array<uint32, (size_t)RenderPassEndReason::Count> m_renderPassStats{};
 	void sync_RenderPassLoadTextures(CachedFBOVk* fboVk);
 	void sync_RenderPassStoreTextures(CachedFBOVk* fboVk);
 

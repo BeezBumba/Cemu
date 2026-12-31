@@ -236,6 +236,9 @@ void VulkanRenderer::DetermineVendor()
 		cemuLog_log(LogType::Force, "Vulkan: Buffer relocation: {}", m_featureControl.relocateBuffers ? "enabled" : "disabled");
 	}
 
+	if (const char* statsEnv = getenv("CEMU_VK_PASS_STATS"))
+		m_renderPassStatsEnabled = statsEnv[0] == '1';
+
 	cemuLog_log(LogType::Force, "Using GPU: {}", properties.properties.deviceName);
 
 	if (m_featureControl.deviceExtensions.driver_properties)
@@ -2323,7 +2326,7 @@ bool VulkanRenderer::submit_canDeferToRenderPassEnd() const
 
 void VulkanRenderer::SubmitCommandBuffer(VkSemaphore signalSemaphore, VkSemaphore waitSemaphore)
 {
-	draw_endRenderPass();
+	draw_endRenderPass(RenderPassEndReason::Submit);
 
 	occlusionQuery_notifyEndCommandBuffer();
 
@@ -3277,7 +3280,10 @@ void VulkanRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 		SwapBuffer(false);
 
 	if(swapTV)
+	{
 		VulkanBenchmarkPrintResults();
+		renderPassStats_endFrame();
+	}
 }
 
 void VulkanRenderer::ClearColorbuffer(bool padView)
@@ -3295,7 +3301,7 @@ void VulkanRenderer::ClearColorbuffer(bool padView)
 
 void VulkanRenderer::ClearColorImageRaw(VkImage image, uint32 sliceIndex, uint32 mipIndex, const VkClearColorValue& color, VkImageLayout inputLayout, VkImageLayout outputLayout)
 {
-	draw_endRenderPass();
+	draw_endRenderPass(RenderPassEndReason::TextureClear);
 
 	VkImageSubresourceRange subresourceRange{};
 	subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -3633,7 +3639,7 @@ VkDescriptorSetInfo::~VkDescriptorSetInfo()
 
 void VulkanRenderer::texture_clearSlice(LatteTexture* hostTexture, sint32 sliceIndex, sint32 mipIndex)
 {
-	draw_endRenderPass();
+	draw_endRenderPass(RenderPassEndReason::TextureClear);
 	auto vkTexture = (LatteTextureVk*)hostTexture;
 	if (vkTexture->isDepth)
 		texture_clearDepthSlice(hostTexture, sliceIndex, mipIndex, true, vkTexture->hasStencil, 0.0f, 0);
@@ -3656,7 +3662,7 @@ void VulkanRenderer::texture_clearColorSlice(LatteTexture* hostTexture, sint32 s
 
 void VulkanRenderer::texture_clearDepthSlice(LatteTexture* hostTexture, uint32 sliceIndex, sint32 mipIndex, bool clearDepth, bool clearStencil, float depthValue, uint32 stencilValue)
 {
-	draw_endRenderPass(); // vkCmdClearDepthStencilImage must not be inside renderpass
+	draw_endRenderPass(RenderPassEndReason::TextureClear); // vkCmdClearDepthStencilImage must not be inside renderpass
 
 	auto vkTexture = (LatteTextureVk*)hostTexture;
 
@@ -3701,7 +3707,7 @@ void VulkanRenderer::texture_loadSlice(LatteTexture* hostTexture, sint32 width, 
 	auto vkImageObj = vkTexture->GetImageObj();
 	vkImageObj->flagForCurrentCommandBuffer();
 
-	draw_endRenderPass();
+	draw_endRenderPass(RenderPassEndReason::TextureUpload);
 
 	VkMemoryRequirements memRequirements;
 	vkGetImageMemoryRequirements(m_logicalDevice, vkImageObj->m_image, &memRequirements);
@@ -3814,7 +3820,7 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 	LatteTextureVk* srcVk = static_cast<LatteTextureVk*>(src);
 	LatteTextureVk* dstVk = static_cast<LatteTextureVk*>(dst);
 
-	draw_endRenderPass(); // vkCmdCopyImage must be called outside of a renderpass
+	draw_endRenderPass(RenderPassEndReason::TextureCopy); // vkCmdCopyImage must be called outside of a renderpass
 
 	VKRObjectTexture* srcVkObj = srcVk->GetImageObj();
 	VKRObjectTexture* dstVkObj = dstVk->GetImageObj();
@@ -4144,7 +4150,7 @@ void VulkanRenderer::bufferCache_upload(uint8* buffer, sint32 size, uint32 buffe
 		}
 	}
 
-	draw_endRenderPass();
+	draw_endRenderPass(RenderPassEndReason::BufferUpload);
 
 	VKRSynchronizedRingAllocator& vkMemAllocator = memoryManager->getStagingAllocator();
 
@@ -4172,7 +4178,7 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 	cemu_assert_debug(!m_useHostMemoryForCache);
 	bufferCache_markRangeUsed(srcOffset, size);
 	bufferCache_markRangeUsed(dstOffset, size);
-	draw_endRenderPass();
+	draw_endRenderPass(RenderPassEndReason::BufferCopy);
 
 	barrier_sequentializeTransfer();
 
@@ -4190,7 +4196,7 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 
 void VulkanRenderer::bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uint32 dstOffset, uint32 size)
 {
-	draw_endRenderPass();
+	draw_endRenderPass(RenderPassEndReason::Streamout);
 
 	VkBuffer dstBuffer;
 	if (m_useHostMemoryForCache)

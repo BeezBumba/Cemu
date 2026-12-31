@@ -1266,12 +1266,19 @@ void VulkanRenderer::draw_setRenderPass()
 	bool feedbackLoopHandlesSelfDependency = UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency();
 	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency;
 	bool overridePassReuse = selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier);
+	RenderPassEndReason endReason = RenderPassEndReason::SelfDependency;
 	// a fragment->vertex dependency is not possible inside a renderpass
 	if (m_featureControl.optimizeForTileBasedGPU && m_state.descriptorSetsChanged && sync_vertexStageHasPendingWrites())
+	{
 		overridePassReuse = true;
+		endReason = RenderPassEndReason::VertexTexture;
+	}
 	// make prior attachment writes visible to texture reads
 	if (m_renderPassSplitSkipped && currentSelfDependencyInfo.HasSelfDependency())
+	{
 		overridePassReuse = true;
+		endReason = RenderPassEndReason::SplitSkipped;
+	}
 
 	if (!overridePassReuse && m_state.activeRenderpassFBO == fboVk)
 	{
@@ -1285,7 +1292,7 @@ void VulkanRenderer::draw_setRenderPass()
 		occlusionQuery_resumeInRenderPass();
 		return;
 	}
-	draw_endRenderPass();
+	draw_endRenderPass(m_state.activeRenderpassFBO != fboVk ? RenderPassEndReason::TargetChange : endReason);
 	if (m_state.descriptorSetsChanged)
 		sync_inputTexturesChanged();
 
@@ -1325,10 +1332,11 @@ void VulkanRenderer::draw_setRenderPass()
 	occlusionQuery_resumeInRenderPass();
 }
 
-void VulkanRenderer::draw_endRenderPass()
+void VulkanRenderer::draw_endRenderPass(RenderPassEndReason reason)
 {
 	if (!m_state.activeRenderpassFBO)
 		return;
+	m_renderPassStats[(size_t)reason]++;
 	occlusionQuery_suspendInRenderPass();
 	if (m_featureControl.deviceExtensions.dynamic_rendering)
 		vkCmdEndRenderingKHR(m_state.currentCommandBuffer);
@@ -1337,6 +1345,27 @@ void VulkanRenderer::draw_endRenderPass()
 	sync_RenderPassStoreTextures(m_state.activeRenderpassFBO);
 	m_state.activeRenderpassFBO = nullptr;
 	m_renderPassSplitSkipped = false;
+}
+
+void VulkanRenderer::renderPassStats_endFrame()
+{
+	constexpr uint32 LOG_INTERVAL = 120;
+	if (!m_renderPassStatsEnabled || ++m_renderPassStatsFrames < LOG_INTERVAL)
+		return;
+	static constexpr const char* s_reasonNames[] = { "other", "target change", "self dependency", "vertex texture", "split skipped", "buffer upload", "buffer copy",
+		"streamout", "query", "surface copy", "texture copy", "texture clear", "texture upload", "readback", "submit" };
+	static_assert(std::size(s_reasonNames) == (size_t)RenderPassEndReason::Count);
+	std::string text;
+	uint32 total = 0;
+	for (size_t i = 0; i < m_renderPassStats.size(); i++)
+	{
+		total += m_renderPassStats[i];
+		if (m_renderPassStats[i] != 0)
+			text += fmt::format(", {}: {:.1f}", s_reasonNames[i], (float)m_renderPassStats[i] / LOG_INTERVAL);
+	}
+	cemuLog_log(LogType::Force, "Renderpasses per frame: {:.1f}{}", (float)total / LOG_INTERVAL, text);
+	m_renderPassStats = {};
+	m_renderPassStatsFrames = 0;
 }
 
 // Defined in the Common renderer
