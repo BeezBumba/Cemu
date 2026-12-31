@@ -3867,6 +3867,20 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 		}
 	}
 
+	if (srcVk != dstVk)
+	{
+		// make sure all write operations to the src image and all read and write operations to the dst image have finished
+		barrier_imagePair<SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER, SYNC_OP::ANY_TRANSFER>(
+			srcVk, region.srcSubresource, VK_IMAGE_LAYOUT_GENERAL, dstVk, region.dstSubresource, VK_IMAGE_LAYOUT_GENERAL);
+
+		vkCmdCopyImage(m_state.currentCommandBuffer, srcVkObj->m_image, VK_IMAGE_LAYOUT_GENERAL, dstVkObj->m_image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+
+		// make sure the transfer is finished before the images are read or written
+		barrier_imagePair<SYNC_OP::ANY_TRANSFER, SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(
+			srcVk, region.srcSubresource, srcVk->GetDefaultLayout(), dstVk, region.dstSubresource, dstVk->GetDefaultLayout());
+		return;
+	}
+
 	// make sure all write operations to the src image have finished
 	barrier_image<SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER, SYNC_OP::ANY_TRANSFER>(srcVk, region.srcSubresource, VK_IMAGE_LAYOUT_GENERAL);
 	// make sure all read and write operations to the dst image have finished

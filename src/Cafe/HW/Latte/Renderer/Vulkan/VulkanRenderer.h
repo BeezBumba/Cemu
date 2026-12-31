@@ -1001,6 +1001,38 @@ private:
 		vkTexture->SetImageLayout(subresourceRange, newLayout);
 	}
 
+	// combined barrier for the source and destination image of a copy. On tile-based GPUs every separate barrier stalls all queues
+	template<uint32 TSrcSyncOpA, uint32 TSrcSyncOpB, uint32 TDstSyncOp>
+	void barrier_imagePair(LatteTextureVk* textureA, const VkImageSubresourceLayers& layersA, VkImageLayout newLayoutA, LatteTextureVk* textureB, const VkImageSubresourceLayers& layersB, VkImageLayout newLayoutB)
+	{
+		cemu_assert_debug(textureA != textureB);
+		VkPipelineStageFlags srcStagesA = 0;
+		VkPipelineStageFlags srcStagesB = 0;
+		VkPipelineStageFlags dstStages = 0;
+		VkImageMemoryBarrier barriers[2]{};
+		barrier_calcStageAndMask<TSrcSyncOpA>(srcStagesA, barriers[0].srcAccessMask);
+		barrier_calcStageAndMask<TSrcSyncOpB>(srcStagesB, barriers[1].srcAccessMask);
+		auto initBarrier = [&](VkImageMemoryBarrier& barrier, LatteTextureVk* texture, const VkImageSubresourceLayers& layers, VkImageLayout newLayout)
+		{
+			barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier_calcStageAndMask<TDstSyncOp>(dstStages, barrier.dstAccessMask);
+			barrier.image = texture->GetImageObj()->m_image;
+			barrier.subresourceRange.aspectMask = layers.aspectMask;
+			barrier.subresourceRange.baseArrayLayer = layers.baseArrayLayer;
+			barrier.subresourceRange.layerCount = layers.layerCount;
+			barrier.subresourceRange.baseMipLevel = layers.mipLevel;
+			barrier.subresourceRange.levelCount = 1;
+			barrier.oldLayout = texture->GetImageLayout(barrier.subresourceRange);
+			barrier.newLayout = newLayout;
+			texture->SetImageLayout(barrier.subresourceRange, newLayout);
+		};
+		initBarrier(barriers[0], textureA, layersA, newLayoutA);
+		initBarrier(barriers[1], textureB, layersB, newLayoutB);
+		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStagesA | srcStagesB, dstStages, 0, 0, nullptr, 0, nullptr, 2, barriers);
+	}
+
 
 public:
 	bool GetDisableMultithreadedCompilation() const { return m_featureControl.disableMultithreadedCompilation; }
