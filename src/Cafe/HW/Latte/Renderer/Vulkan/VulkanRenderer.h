@@ -336,6 +336,9 @@ public:
 	void bufferCache_init(const sint32 bufferSize) override;
 	void bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset) override;
 	void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) override;
+	void bufferCache_uploadBeforeCurrentCommandBuffer(uint8* buffer, uint32 size, uint32 bufferOffset);
+	void bufferCache_markRangeUsed(uint32 offset, uint32 size);
+	uint32 bufferCache_getLastUse(uint32 offset, uint32 size) const;
 
 	void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) override;
 	void buffer_bindVertexStrideWorkaroundBuffer(VkBuffer fixedBuffer, uint32 offset, uint32 bufferIndex, uint32 size);
@@ -420,6 +423,7 @@ private:
 
 		// invalidation / flushing
 		uint64 currentFlushIndex{0};
+		uint64 vertexStageSyncedFlushIndex{0}; // rendertarget writes with a flush index below this are visible to vertex/geometry shaders
 		bool colorBufferSyncPending{false}; // guest color-buffer sync since the previous draw; survives command-buffer resets
 		bool requestFlush{ false }; // flush after every draw operation. The renderpass dependencies dont handle dependencies across multiple drawcalls inside a single renderpass
 
@@ -495,6 +499,7 @@ private:
 		bool usingDebugMarkerTool{ false }; // validation layer or other tool capable of handling debug markers is used
 		bool usingTracingTool{ false }; // frame debugger or other API replaying tool is used
 		bool disableMultithreadedCompilation{ false }; // for old nvidia drivers
+		bool optimizeForTileBasedGPU{ false }; // avoid renderpass splits and fragment->vertex dependencies, both are very expensive on tile-based GPUs
 
 	}m_featureControl{};
 	static bool CheckDeviceExtensionSupport(const VkPhysicalDevice device, FeatureControl& info);
@@ -562,6 +567,11 @@ private:
 
 	// draw synchronization helper
 	void sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass = false);
+	bool sync_vertexStageHasPendingWrites() const;
+	// set if ending the active renderpass was avoided (only if optimizeForTileBasedGPU is set)
+	// PanVK exposes VK_EXT_attachment_feedback_loop_layout, but texture reads don't see attachment writes of the same renderpass
+	// so if a later drawcall samples an active attachment, the renderpass has to be split after all
+	bool m_renderPassSplitSkipped{};
 	void sync_RenderPassLoadTextures(CachedFBOVk* fboVk);
 	void sync_RenderPassStoreTextures(CachedFBOVk* fboVk);
 
@@ -628,6 +638,11 @@ private:
 	// buffer cache (attributes, uniforms and streamout)
 	VkBuffer m_bufferCache = VK_NULL_HANDLE;
 	VkDeviceMemory m_bufferCacheMemory = VK_NULL_HANDLE;
+	uint8* m_bufferCacheMappedPtr{}; // only set if optimizeForTileBasedGPU is enabled and the memory is host visible and coherent
+	// tracks which command buffer last accessed each page of the buffer cache (command buffer id + 1, zero if never used. Only used if optimizeForTileBasedGPU is set)
+	// uploads to pages not accessed by the current command buffer can be executed ahead of it and thus don't have to interrupt the active renderpass
+	static constexpr uint32 BUFFER_CACHE_TRACKING_PAGE_BITS = 10;
+	std::vector<uint32> m_bufferCachePageLastUse;
 
 	// texture readback
 	VkBuffer m_textureReadbackBuffer = VK_NULL_HANDLE;
@@ -669,6 +684,8 @@ private:
 	std::array<size_t, kCommandBufferPoolSize> m_cmdBufferUniformRingbufIndices {}; // read index in the uniform ringbuffer after the command buffer finishes
 	std::array<VkFence, kCommandBufferPoolSize> m_cmdBufferFences;
 	std::array<VkCommandBuffer, kCommandBufferPoolSize> m_commandBuffers;
+	std::array<VkCommandBuffer, kCommandBufferPoolSize> m_uploadCommandBuffers{}; // executed right before the command buffer with the same index. Only allocated if optimizeForTileBasedGPU is set
+	bool m_uploadCommandBufferActive{false}; // true if the upload command buffer for the current command buffer is recording
 	std::array<VkSemaphore, kCommandBufferPoolSize> m_commandBufferSemaphores;
 
 	VkSemaphore GetLastSubmittedCmdBufferSemaphore()
@@ -681,6 +698,13 @@ private:
 
 	uint32 m_recordedDrawcalls{}; // number of drawcalls recorded into current command buffer
 	uint32 m_submitThreshold{}; // submit current buffer if recordedDrawcalls exceeds this number
+	static constexpr uint32 DEFAULT_SUBMIT_THRESHOLD = 300;
+	bool m_submitSoonRequested{}; // set if something is waiting for the result of the current command buffer
+	bool m_submitAtRenderPassEnd{}; // threshold was reached, submit as soon as the active renderpass ends. Only used if optimizeForTileBasedGPU is set
+	bool m_fullSyncOnNextSubmit{}; // the current command buffer accesses buffers with untracked vertex stage dependencies (streamout). Only used if optimizeForTileBasedGPU is set
+	size_t m_uniformRingbufIndexAtBegin{}; // write index of the uniform ringbuffer when the current command buffer was started
+	void submit_beginBarrier(VkCommandBuffer commandBuffer, bool includeVertexStages);
+	bool submit_canDeferToRenderPassEnd() const;
 	bool m_submitOnIdle{}; // submit current buffer if Latte command processor goes into idle state (no more commands or waiting for externally signaled condition)
 
 	// drawcall handling
