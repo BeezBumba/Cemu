@@ -1106,6 +1106,9 @@ static void compilePipeline_thread(sint32 threadIndex)
 	// except for one thread which we always run at normal priority to prevent the opposite scenario where all compile threads are starved
 	if(threadIndex != 0)
 		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif BOOST_OS_LINUX
+	if(threadIndex != 0)
+		SetCurrentThreadLowPriority();
 #endif
 	while (!s_compileThreadsShutdownSignal)
 	{

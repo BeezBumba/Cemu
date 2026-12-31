@@ -44,6 +44,14 @@ Vector2<T> rad2deg(const Vector2<T>& v) { return { rad2deg(v.x), rad2deg(v.y) };
 
 uint32_t GetPhysicalCoreCount();
 
+#if BOOST_OS_LINUX
+// reduce the scheduling priority of the calling thread. Intended for background work
+void SetCurrentThreadLowPriority();
+// on ARM CPUs with heterogeneous cores (big.LITTLE) restrict the calling thread to the fast cores. Does nothing if there aren't at least minCoreCount fast cores
+// note that threads created by the calling thread will inherit the restriction
+void PinCurrentThreadToFastCores(uint32_t minCoreCount);
+#endif
+
 // Creates a temporary file to test for write access
 bool TestWriteAccess(const fs::path& p);
 

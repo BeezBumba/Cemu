@@ -16,6 +16,12 @@
 #include <TlHelp32.h>
 #endif
 
+#if BOOST_OS_LINUX
+#include <sched.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
 std::string& ltrim(std::string& str, const std::string& chars)
 {
 	str.erase(0, str.find_first_not_of(chars));
@@ -270,6 +276,60 @@ uint32_t GetPhysicalCoreCount()
 	return std::thread::hardware_concurrency();
 #endif
 }
+
+#if BOOST_OS_LINUX
+void SetCurrentThreadLowPriority()
+{
+	// on Linux the nice value is a per-thread attribute
+	setpriority(PRIO_PROCESS, (id_t)gettid(), 10);
+}
+
+void PinCurrentThreadToFastCores(uint32_t minCoreCount)
+{
+#if defined(__aarch64__)
+	static const cpu_set_t s_fastCores = []() {
+		cpu_set_t fastCores;
+		CPU_ZERO(&fastCores);
+		cpu_set_t allowedCores;
+		CPU_ZERO(&allowedCores);
+		if (sched_getaffinity(getpid(), sizeof(allowedCores), &allowedCores) != 0)
+			return fastCores;
+		// cpu_capacity is the relative performance of each core as determined by the kernel, where the fastest core is 1024
+		std::array<uint32_t, CPU_SETSIZE> capacity{};
+		uint32_t maxCapacity = 0;
+		for (int i = 0; i < CPU_SETSIZE; i++)
+		{
+			if (!CPU_ISSET(i, &allowedCores))
+				continue;
+			std::ifstream file(fmt::format("/sys/devices/system/cpu/cpu{}/cpu_capacity", i));
+			if (!(file >> capacity[i]))
+				return fastCores; // not available
+			maxCapacity = std::max(maxCapacity, capacity[i]);
+		}
+		uint32_t numSlowCores = 0;
+		for (int i = 0; i < CPU_SETSIZE; i++)
+		{
+			if (!CPU_ISSET(i, &allowedCores))
+				continue;
+			// allow for some variance since cores of the same type can have different maximum clocks
+			if (capacity[i] * 4 >= maxCapacity * 3)
+				CPU_SET(i, &fastCores);
+			else
+				numSlowCores++;
+		}
+		if (numSlowCores == 0)
+			CPU_ZERO(&fastCores); // all cores are equal
+		else
+			cemuLog_log(LogType::Force, "Detected {} fast and {} slow CPU cores", CPU_COUNT(&fastCores), numSlowCores);
+		return fastCores;
+	}();
+	if (CPU_COUNT(&s_fastCores) < (int)minCoreCount || CPU_COUNT(&s_fastCores) == 0)
+		return;
+	if (sched_setaffinity(0, sizeof(s_fastCores), &s_fastCores) != 0)
+		cemuLog_log(LogType::Force, "Failed to restrict thread to fast CPU cores");
+#endif
+}
+#endif
 
 bool TestWriteAccess(const fs::path& p)
 {
