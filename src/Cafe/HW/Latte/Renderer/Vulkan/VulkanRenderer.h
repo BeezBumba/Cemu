@@ -339,6 +339,8 @@ public:
 	void bufferCache_uploadBeforeCurrentCommandBuffer(uint8* buffer, uint32 size, uint32 bufferOffset);
 	void bufferCache_markRangeUsed(uint32 offset, uint32 size);
 	uint32 bufferCache_getLastUse(uint32 offset, uint32 size) const;
+	void bufferCache_flushStreamoutCopies();
+	bool bufferCache_hasPendingStreamoutCopy(uint32 dstOffset, uint32 size) const;
 	bool bufferCache_preferRelocation(uint32 offset, uint32 size) override;
 	uint64 bufferCache_getCurrentUseId() override;
 	bool bufferCache_hasUseFinished(uint64 useId) override;
@@ -577,6 +579,9 @@ private:
 	// PanVK exposes VK_EXT_attachment_feedback_loop_layout, but texture reads don't see attachment writes of the same renderpass
 	// so if a later drawcall samples an active attachment, the renderpass has to be split after all
 	bool m_renderPassSplitSkipped{};
+	// streamout copies (xfb ringbuffer -> buffer cache) which are recorded as soon as the active renderpass ends. Always empty if there is no active renderpass
+	std::vector<VkBufferCopy> m_pendingStreamoutCopies;
+	VkDeviceSize m_pendingStreamoutCopySize{};
 	void sync_RenderPassLoadTextures(CachedFBOVk* fboVk);
 	void sync_RenderPassStoreTextures(CachedFBOVk* fboVk);
 
