@@ -243,6 +243,9 @@ void VulkanRenderer::DetermineVendor()
 		const char* mergeEnv = getenv("CEMU_VK_PASS_MERGE"); // set to 0 to disable for testing
 		m_featureControl.mergeRenderPasses = !mergeEnv || mergeEnv[0] != '0';
 		cemuLog_log(LogType::Force, "Vulkan: Merging of renderpasses: {}", m_featureControl.mergeRenderPasses ? "enabled" : "disabled");
+		const char* copyOverlapEnv = getenv("CEMU_VK_COPY_OVERLAP"); // set to 0 to disable for testing
+		m_featureControl.relaxCopyBarriers = !copyOverlapEnv || copyOverlapEnv[0] != '0';
+		cemuLog_log(LogType::Force, "Vulkan: Overlapping texture copies: {}", m_featureControl.relaxCopyBarriers ? "enabled" : "disabled");
 	}
 
 	if (const char* statsEnv = getenv("CEMU_VK_PASS_STATS"))
@@ -2305,7 +2308,7 @@ void VulkanRenderer::WaitForNextFinishedCommandBuffer()
 // used in place of a semaphore between submits. Unlike with a semaphore the vertex stages can be excluded, which allows them to overlap with prior fragment work
 // this is safe because all vertex stage dependencies are handled explicitly:
 // - rendertargets sampled by vertex shaders are tracked via vertexStageSyncedFlushIndex
-// - transfers are always followed by a barrier which includes the vertex stages
+// - transfers are always followed by a barrier which includes the vertex stages, except for texture copies which are tracked via m_vkFlushIndex_copyWrite
 // - streamout sets m_fullSyncOnNextSubmit
 void VulkanRenderer::submit_beginBarrier(VkCommandBuffer commandBuffer, bool includeVertexStages)
 {
@@ -3942,8 +3945,12 @@ void VulkanRenderer::texture_copyImageSubData(LatteTexture* src, sint32 srcMip, 
 		vkCmdCopyImage(m_state.currentCommandBuffer, srcVkObj->m_image, VK_IMAGE_LAYOUT_GENERAL, dstVkObj->m_image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
 
 		// make sure the transfer is finished before the images are read or written
+		// vertex stages rarely read the copied texture. Their reads are synchronized on demand, but this isn't tracked for compressed textures
+		const bool relaxBarrier = m_featureControl.relaxCopyBarriers && !dstVk->IsCompressedFormat();
+		if (relaxBarrier)
+			dstVk->m_vkFlushIndex_copyWrite = m_state.currentFlushIndex;
 		barrier_imagePair<SYNC_OP::ANY_TRANSFER, SYNC_OP::ANY_TRANSFER, SYNC_OP::IMAGE_READ | SYNC_OP::IMAGE_WRITE | SYNC_OP::ANY_TRANSFER>(
-			srcVk, region.srcSubresource, srcVk->GetDefaultLayout(), dstVk, region.dstSubresource, dstVk->GetDefaultLayout());
+			srcVk, region.srcSubresource, srcVk->GetDefaultLayout(), dstVk, region.dstSubresource, dstVk->GetDefaultLayout(), true, !relaxBarrier);
 		return;
 	}
 

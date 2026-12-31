@@ -514,6 +514,7 @@ private:
 		bool queriesInsideRenderPass{ false }; // dont split renderpasses for occlusion queries. Requires optimizeForTileBasedGPU and VK_EXT_host_query_reset
 		bool batchStreamoutCopies{ false }; // collect streamout copies until the renderpass ends or the data is needed. Requires optimizeForTileBasedGPU
 		bool earlySubmits{ false }; // submit earlier if the GPU has no work left. Requires overlapSubmits
+		bool relaxCopyBarriers{ false }; // dont let vertex stages wait for texture copies unless they read the texture. Requires optimizeForTileBasedGPU
 		bool mergeRenderPasses{ false }; // stay in the active renderpass if a draw uses a subset of its attachments. Requires optimizeForTileBasedGPU
 		bool relocateBuffers{ false }; // move cached buffers instead of overwriting them while they are in use. Requires optimizeForTileBasedGPU
 		bool optimizeForTileBasedGPU{ false }; // avoid renderpass splits and fragment->vertex dependencies, both are very expensive on tile-based GPUs
@@ -609,6 +610,7 @@ private:
 	// draw synchronization helper
 	void sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass = false);
 	bool sync_vertexStageHasPendingWrites() const;
+	bool sync_hasPendingCopyWrite(const LatteTextureVk* texture) const;
 	// set if ending the active renderpass was avoided (only if optimizeForTileBasedGPU is set)
 	// PanVK exposes VK_EXT_attachment_feedback_loop_layout, but texture reads don't see attachment writes of the same renderpass
 	// so if a later drawcall samples an active attachment, the renderpass has to be split after all
@@ -1054,8 +1056,9 @@ private:
 	}
 
 	// combined barrier for the source and destination image of a copy. On tile-based GPUs every separate barrier stalls all queues
+	// srcVertexStages/dstVertexStages: If false then vertex and geometry stages are excluded from the barrier
 	template<uint32 TSrcSyncOpA, uint32 TSrcSyncOpB, uint32 TDstSyncOp>
-	void barrier_imagePair(LatteTextureVk* textureA, const VkImageSubresourceLayers& layersA, VkImageLayout newLayoutA, LatteTextureVk* textureB, const VkImageSubresourceLayers& layersB, VkImageLayout newLayoutB)
+	void barrier_imagePair(LatteTextureVk* textureA, const VkImageSubresourceLayers& layersA, VkImageLayout newLayoutA, LatteTextureVk* textureB, const VkImageSubresourceLayers& layersB, VkImageLayout newLayoutB, bool srcVertexStages = true, bool dstVertexStages = true)
 	{
 		cemu_assert_debug(textureA != textureB);
 		VkPipelineStageFlags srcStagesA = 0;
@@ -1082,7 +1085,13 @@ private:
 		};
 		initBarrier(barriers[0], textureA, layersA, newLayoutA);
 		initBarrier(barriers[1], textureB, layersB, newLayoutB);
-		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStagesA | srcStagesB, dstStages, 0, 0, nullptr, 0, nullptr, 2, barriers);
+		VkPipelineStageFlags srcStages = srcStagesA | srcStagesB;
+		const VkPipelineStageFlags vertexStages = m_graphicsShaderStageMask & ~VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		if (!srcVertexStages)
+			srcStages &= ~vertexStages;
+		if (!dstVertexStages)
+			dstStages &= ~vertexStages;
+		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStages, dstStages, 0, 0, nullptr, 0, nullptr, 2, barriers);
 	}
 
 

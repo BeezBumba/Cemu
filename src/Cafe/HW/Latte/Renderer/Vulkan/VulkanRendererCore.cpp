@@ -398,7 +398,7 @@ PipelineInfo* VulkanRenderer::draw_tryMergeIntoActiveRenderPass(uint32 indexCoun
 		return nullptr;
 	}
 	// the draw must not read any of the unused attachments or textures which require a barrier
-	auto canReadTextures = [&](LatteDecompilerShader* shader, uint32 textureUnitBase, uint64 syncedFlushIndex) -> bool
+	auto canReadTextures = [&](LatteDecompilerShader* shader, uint32 textureUnitBase, uint64 syncedFlushIndex, bool isVertexStage) -> bool
 	{
 		if (!shader)
 			return true;
@@ -411,15 +411,17 @@ PipelineInfo* VulkanRenderer::draw_tryMergeIntoActiveRenderPass(uint32 indexCoun
 			LatteTextureVk* texture = static_cast<LatteTextureVk*>(view->baseTexture);
 			if (texture->m_vkFlushIndex_write != 0 && texture->m_vkFlushIndex_write >= syncedFlushIndex) // 0 if never used as a render target
 				return false;
+			if (isVertexStage && sync_hasPendingCopyWrite(texture))
+				return false;
 			if (std::find(unusedAttachments.begin(), unusedAttachments.end(), view->baseTexture) != unusedAttachments.end())
 				return false;
 		}
 		return true;
 	};
 	const uint64 vertexSyncedIndex = std::min<uint64>(m_state.vertexStageSyncedFlushIndex, m_state.currentFlushIndex);
-	if (!canReadTextures(LatteSHRC_GetActiveVertexShader(), LATTE_CEMU_VS_TEX_UNIT_BASE, vertexSyncedIndex) ||
-		!canReadTextures(LatteSHRC_GetActiveGeometryShader(), LATTE_CEMU_GS_TEX_UNIT_BASE, vertexSyncedIndex) ||
-		!canReadTextures(LatteSHRC_GetActivePixelShader(), LATTE_CEMU_PS_TEX_UNIT_BASE, m_state.currentFlushIndex))
+	if (!canReadTextures(LatteSHRC_GetActiveVertexShader(), LATTE_CEMU_VS_TEX_UNIT_BASE, vertexSyncedIndex, true) ||
+		!canReadTextures(LatteSHRC_GetActiveGeometryShader(), LATTE_CEMU_GS_TEX_UNIT_BASE, vertexSyncedIndex, true) ||
+		!canReadTextures(LatteSHRC_GetActivePixelShader(), LATTE_CEMU_PS_TEX_UNIT_BASE, m_state.currentFlushIndex, false))
 	{
 		m_renderPassMergeStats.sampled++;
 		return nullptr;
@@ -1158,6 +1160,12 @@ void VulkanRenderer::SurfaceSync(Latte::E_COHER_CNTL coher, MPTR address, uint32
 
 // returns true if a vertex or geometry shader texture has rendertarget writes which are not yet visible to these stages
 // only used if optimizeForTileBasedGPU is set, otherwise every barrier includes all shader stages
+// returns true if the texture was updated by a copy which the vertex stages didn't synchronize with yet
+bool VulkanRenderer::sync_hasPendingCopyWrite(const LatteTextureVk* texture) const
+{
+	return texture->m_vkFlushIndex_copyWrite != 0 && texture->m_vkFlushIndex_copyWrite >= m_state.vertexStageSyncedFlushIndex;
+}
+
 bool VulkanRenderer::sync_vertexStageHasPendingWrites() const
 {
 	for (VkDescriptorSetInfo* dsInfo : {m_state.activeVertexDS, m_state.activeGeometryDS})
@@ -1166,7 +1174,7 @@ bool VulkanRenderer::sync_vertexStageHasPendingWrites() const
 			continue;
 		for (auto& tex : dsInfo->list_fboCandidates)
 		{
-			if (tex->m_vkFlushIndex_write >= m_state.vertexStageSyncedFlushIndex)
+			if (tex->m_vkFlushIndex_write >= m_state.vertexStageSyncedFlushIndex || sync_hasPendingCopyWrite(tex))
 				return true;
 		}
 	}
@@ -1187,7 +1195,7 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		for (auto& tex : m_state.activeVertexDS->list_fboCandidates)
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
-			if (tex->m_vkFlushIndex_write >= vertexSyncedIndex)
+			if (tex->m_vkFlushIndex_write >= vertexSyncedIndex || sync_hasPendingCopyWrite(tex))
 			{
 				writeFlushRequired = true;
 				vertexStageSyncRequired = true;
@@ -1199,7 +1207,7 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		for (auto& tex : m_state.activeGeometryDS->list_fboCandidates)
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
-			if (tex->m_vkFlushIndex_write >= vertexSyncedIndex)
+			if (tex->m_vkFlushIndex_write >= vertexSyncedIndex || sync_hasPendingCopyWrite(tex))
 			{
 				writeFlushRequired = true;
 				vertexStageSyncRequired = true;
@@ -1253,7 +1261,14 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 			// dst
 			const VkPipelineStageFlags shaderStages = vertexStageSyncRequired ? m_graphicsShaderStageMask : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
 			if (vertexStageSyncRequired)
+			{
 				m_state.vertexStageSyncedFlushIndex = m_state.currentFlushIndex + 1;
+				if (m_featureControl.relaxCopyBarriers)
+				{
+					srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+					memoryBarrier.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+				}
+			}
 			dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | shaderStages;
 			memoryBarrier.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 
