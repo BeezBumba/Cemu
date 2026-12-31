@@ -513,6 +513,7 @@ private:
 		bool overlapSubmits{ false }; // allow vertex work to overlap with fragment work of previously submitted command buffers. Requires optimizeForTileBasedGPU
 		bool queriesInsideRenderPass{ false }; // dont split renderpasses for occlusion queries. Requires optimizeForTileBasedGPU and VK_EXT_host_query_reset
 		bool batchStreamoutCopies{ false }; // collect streamout copies until the renderpass ends or the data is needed. Requires optimizeForTileBasedGPU
+		bool earlySubmits{ false }; // submit earlier if the GPU has no work left. Requires overlapSubmits
 		bool mergeRenderPasses{ false }; // stay in the active renderpass if a draw uses a subset of its attachments. Requires optimizeForTileBasedGPU
 		bool relocateBuffers{ false }; // move cached buffers instead of overwriting them while they are in use. Requires optimizeForTileBasedGPU
 		bool optimizeForTileBasedGPU{ false }; // avoid renderpass splits and fragment->vertex dependencies, both are very expensive on tile-based GPUs
@@ -562,6 +563,7 @@ private:
 	PipelineInfo* draw_createGraphicsPipeline(uint32 indexCount);
 	PipelineInfo* draw_getPipelineAndMergeRenderPass(uint32 indexCount);
 	PipelineInfo* draw_tryMergeIntoActiveRenderPass(uint32 indexCount);
+	bool draw_mayContinueActiveRenderPass() const;
 	uint64 draw_calculateMergedPipelineHash(uint64 pipelineHash) const;
 	PipelineInfo* draw_getOrCreateGraphicsPipeline(uint32 indexCount);
 
@@ -766,6 +768,14 @@ private:
 	size_t m_uniformRingbufIndexAtBegin{}; // write index of the uniform ringbuffer when the current command buffer was started
 	void submit_beginBarrier(VkCommandBuffer commandBuffer, bool includeVertexStages);
 	bool submit_canDeferToRenderPassEnd() const;
+	// early submits: if the GPU runs out of work then don't wait until the regular drawcall threshold is reached
+	static constexpr uint32 EARLY_SUBMIT_MIN_DRAWS = 32;
+	static constexpr uint32 EARLY_SUBMIT_MIN_DRAWS_IN_PASS = 128; // higher because it splits the renderpass
+	static constexpr uint32 EARLY_SUBMIT_MAX_PER_FRAME = 12;
+	uint32 m_earlySubmitsInFrame{};
+	uint32 m_earlySubmitStats{};
+	std::chrono::steady_clock::time_point m_earlySubmitLastCheck{};
+	bool submit_shouldSubmitEarly(bool splitsRenderPass);
 	bool m_submitOnIdle{}; // submit current buffer if Latte command processor goes into idle state (no more commands or waiting for externally signaled condition)
 
 	// drawcall handling

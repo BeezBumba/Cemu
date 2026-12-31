@@ -326,6 +326,25 @@ uint64 VulkanRenderer::draw_calculateMergedPipelineHash(uint64 pipelineHash) con
 	return std::rotl<uint64>(pipelineHash, 11) + 0x9E3779B97F4A7C15ull * (uint64)(m_state.mergedBlockedColorMask + 1);
 }
 
+// returns true if the next draw uses the active renderpass or could be merged into it
+bool VulkanRenderer::draw_mayContinueActiveRenderPass() const
+{
+	CachedFBOVk* drawFBO = m_state.activeFBO;
+	CachedFBOVk* passFBO = m_state.activeRenderpassFBO;
+	if (!passFBO || !drawFBO || m_state.activeRenderpassFBODeleted)
+		return false;
+	if (drawFBO == passFBO)
+		return true;
+	if (!m_featureControl.mergeRenderPasses || drawFBO->GetExtend().width != passFBO->GetExtend().width || drawFBO->GetExtend().height != passFBO->GetExtend().height)
+		return false;
+	for (uint32 i = 0; i < 8; i++)
+	{
+		if (drawFBO->colorBuffer[i].texture && drawFBO->colorBuffer[i].texture != passFBO->colorBuffer[i].texture)
+			return false;
+	}
+	return !drawFBO->depthBuffer.texture || drawFBO->depthBuffer.texture == passFBO->depthBuffer.texture;
+}
+
 // games often toggle individual render targets or the depth test in between draws, which changes the FBO
 // if the draw only needs a subset of the attachments of the active renderpass then we can stay in it and block writes to the other attachments
 // returns nullptr if merging isn't possible
@@ -1493,6 +1512,8 @@ void VulkanRenderer::renderPassStats_endFrame()
 		(float)mergeStats.merged / LOG_INTERVAL, (float)mergeStats.differentSize / LOG_INTERVAL, (float)mergeStats.differentTargets / LOG_INTERVAL,
 		(float)mergeStats.additionalTargets / LOG_INTERVAL, (float)mergeStats.sampled / LOG_INTERVAL, (float)mergeStats.pipelineNotReady / LOG_INTERVAL);
 	mergeStats = {};
+	cemuLog_log(LogType::Force, "Early submits per frame: {:.1f}", (float)m_earlySubmitStats / LOG_INTERVAL);
+	m_earlySubmitStats = 0;
 	// most frequent texture copies
 	std::vector<std::pair<std::string, uint32>> copies(m_textureCopyStats.begin(), m_textureCopyStats.end());
 	std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
@@ -1692,6 +1713,8 @@ void VulkanRenderer::draw_beginSequence()
 
 	// submit delayed command buffer if the renderpass is about to change
 	if (m_submitAtRenderPassEnd && m_state.activeRenderpassFBO != m_state.activeFBO)
+		SubmitCommandBuffer();
+	else if (submit_shouldSubmitEarly(draw_mayContinueActiveRenderPass()))
 		SubmitCommandBuffer();
 
 	// viewport and scissor box
