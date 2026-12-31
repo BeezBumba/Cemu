@@ -1345,6 +1345,8 @@ void VulkanRenderer::draw_endRenderPass(RenderPassEndReason reason)
 	sync_RenderPassStoreTextures(m_state.activeRenderpassFBO);
 	m_state.activeRenderpassFBO = nullptr;
 	m_renderPassSplitSkipped = false;
+	if (!m_pendingStreamoutCopies.empty())
+		bufferCache_flushStreamoutCopies();
 }
 
 void VulkanRenderer::renderPassStats_endFrame()

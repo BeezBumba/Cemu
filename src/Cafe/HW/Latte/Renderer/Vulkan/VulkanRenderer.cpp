@@ -234,6 +234,9 @@ void VulkanRenderer::DetermineVendor()
 		const char* relocateEnv = getenv("CEMU_VK_BUFFER_RELOCATE"); // set to 0 to disable for testing
 		m_featureControl.relocateBuffers = !relocateEnv || relocateEnv[0] != '0';
 		cemuLog_log(LogType::Force, "Vulkan: Buffer relocation: {}", m_featureControl.relocateBuffers ? "enabled" : "disabled");
+		const char* streamoutEnv = getenv("CEMU_VK_STREAMOUT_BATCH"); // set to 0 to disable for testing
+		m_featureControl.batchStreamoutCopies = !streamoutEnv || streamoutEnv[0] != '0';
+		cemuLog_log(LogType::Force, "Vulkan: Batched streamout copies: {}", m_featureControl.batchStreamoutCopies ? "enabled" : "disabled");
 	}
 
 	if (const char* statsEnv = getenv("CEMU_VK_PASS_STATS"))
@@ -3959,6 +3962,8 @@ void VulkanRenderer::buffer_bindVertexBuffers(std::span<BindBufferParam> binding
 	VkBuffer buffer = m_bufferCache;
 	for (auto& binding : bindings)
 	{
+		if (bufferCache_hasPendingStreamoutCopy(binding.bindOffset, binding.bindSize))
+			draw_endRenderPass(RenderPassEndReason::Streamout); // also records the copies
 		bufferCache_markRangeUsed(binding.bindOffset, binding.bindSize);
 		if (m_state.currentVertexBinding[binding.index].offset == binding.bindOffset)
 			continue;
@@ -4002,6 +4007,8 @@ void VulkanRenderer::buffer_bindUniformBuffer(LatteConst::ShaderType shaderType,
 {
 	cemu_assert_debug(!m_useHostMemoryForCache);
 	cemu_assert_debug(bufferIndex < 16);
+	if (bufferCache_hasPendingStreamoutCopy(offset, size))
+		draw_endRenderPass(RenderPassEndReason::Streamout); // also records the copies
 	bufferCache_markRangeUsed(offset, size);
 	switch (shaderType)
 	{
@@ -4194,8 +4201,54 @@ void VulkanRenderer::bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32
 	barrier_sequentializeTransfer();
 }
 
+bool VulkanRenderer::bufferCache_hasPendingStreamoutCopy(uint32 dstOffset, uint32 size) const
+{
+	for (auto& copy : m_pendingStreamoutCopies)
+	{
+		if (dstOffset < copy.dstOffset + copy.size && copy.dstOffset < (VkDeviceSize)dstOffset + size)
+			return true;
+	}
+	return false;
+}
+
+// called by draw_endRenderPass()
+void VulkanRenderer::bufferCache_flushStreamoutCopies()
+{
+	VkDeviceSize dstBegin = std::numeric_limits<VkDeviceSize>::max();
+	VkDeviceSize dstEnd = 0;
+	for (auto& copy : m_pendingStreamoutCopies)
+	{
+		dstBegin = std::min(dstBegin, copy.dstOffset);
+		dstEnd = std::max(dstEnd, copy.dstOffset + copy.size);
+	}
+	barrier_bufferRange<BUFFER_SHADER_WRITE, TRANSFER_READ,
+		ANY_TRANSFER | BUFFER_SHADER_READ, TRANSFER_WRITE>(
+			m_xfbRingBuffer, 0, VK_WHOLE_SIZE, // wait for all writes to finish
+			m_bufferCache, dstBegin, dstEnd - dstBegin); // wait for all reads to finish
+	barrier_sequentializeTransfer();
+	vkCmdCopyBuffer(m_state.currentCommandBuffer, m_xfbRingBuffer, m_bufferCache, (uint32)m_pendingStreamoutCopies.size(), m_pendingStreamoutCopies.data());
+	barrier_sequentializeTransfer();
+	m_pendingStreamoutCopies.clear();
+	m_pendingStreamoutCopySize = 0;
+}
+
 void VulkanRenderer::bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uint32 dstOffset, uint32 size)
 {
+	if (m_featureControl.batchStreamoutCopies && !m_useHostMemoryForCache && m_state.activeRenderpassFBO)
+	{
+		// writes to the same destination must stay in order, and the ringbuffer must not wrap around while there are pending copies
+		constexpr size_t MAX_PENDING_COPIES = 64;
+		constexpr VkDeviceSize MAX_PENDING_SIZE = 1024 * 1024;
+		if (m_pendingStreamoutCopies.size() < MAX_PENDING_COPIES && m_pendingStreamoutCopySize + size <= MAX_PENDING_SIZE && !bufferCache_hasPendingStreamoutCopy(dstOffset, size))
+		{
+			bufferCache_markRangeUsed(dstOffset, size);
+			m_pendingStreamoutCopies.push_back({ srcOffset, dstOffset, size });
+			m_pendingStreamoutCopySize += size;
+			m_renderPassSplitSkipped = true;
+			return;
+		}
+		// otherwise ending the renderpass below records the pending copies before this one
+	}
 	draw_endRenderPass(RenderPassEndReason::Streamout);
 
 	VkBuffer dstBuffer;

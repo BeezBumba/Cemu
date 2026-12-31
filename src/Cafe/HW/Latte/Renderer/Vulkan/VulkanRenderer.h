@@ -339,6 +339,8 @@ public:
 	void bufferCache_uploadBeforeCurrentCommandBuffer(uint8* buffer, uint32 size, uint32 bufferOffset);
 	void bufferCache_markRangeUsed(uint32 offset, uint32 size);
 	uint32 bufferCache_getLastUse(uint32 offset, uint32 size) const;
+	void bufferCache_flushStreamoutCopies();
+	bool bufferCache_hasPendingStreamoutCopy(uint32 dstOffset, uint32 size) const;
 	bool bufferCache_preferRelocation(uint32 offset, uint32 size) override;
 	uint64 bufferCache_getCurrentUseId() override;
 	bool bufferCache_hasUseFinished(uint64 useId) override;
@@ -505,6 +507,7 @@ private:
 		bool disableMultithreadedCompilation{ false }; // for old nvidia drivers
 		bool overlapSubmits{ false }; // allow vertex work to overlap with fragment work of previously submitted command buffers. Requires optimizeForTileBasedGPU
 		bool queriesInsideRenderPass{ false }; // dont split renderpasses for occlusion queries. Requires optimizeForTileBasedGPU and VK_EXT_host_query_reset
+		bool batchStreamoutCopies{ false }; // collect streamout copies until the renderpass ends or the data is needed. Requires optimizeForTileBasedGPU
 		bool relocateBuffers{ false }; // move cached buffers instead of overwriting them while they are in use. Requires optimizeForTileBasedGPU
 		bool optimizeForTileBasedGPU{ false }; // avoid renderpass splits and fragment->vertex dependencies, both are very expensive on tile-based GPUs
 
@@ -599,6 +602,9 @@ private:
 	// PanVK exposes VK_EXT_attachment_feedback_loop_layout, but texture reads don't see attachment writes of the same renderpass
 	// so if a later drawcall samples an active attachment, the renderpass has to be split after all
 	bool m_renderPassSplitSkipped{};
+	// streamout copies (xfb ringbuffer -> buffer cache) which are recorded as soon as the active renderpass ends. Always empty if there is no active renderpass
+	std::vector<VkBufferCopy> m_pendingStreamoutCopies;
+	VkDeviceSize m_pendingStreamoutCopySize{};
 	// optional statistics about why renderpasses end, enabled with CEMU_VK_PASS_STATS=1
 	bool m_renderPassStatsEnabled{};
 	uint32 m_renderPassStatsFrames{};
