@@ -237,6 +237,9 @@ void VulkanRenderer::DetermineVendor()
 		const char* streamoutEnv = getenv("CEMU_VK_STREAMOUT_BATCH"); // set to 0 to disable for testing
 		m_featureControl.batchStreamoutCopies = !streamoutEnv || streamoutEnv[0] != '0';
 		cemuLog_log(LogType::Force, "Vulkan: Batched streamout copies: {}", m_featureControl.batchStreamoutCopies ? "enabled" : "disabled");
+		const char* mergeEnv = getenv("CEMU_VK_PASS_MERGE"); // set to 0 to disable for testing
+		m_featureControl.mergeRenderPasses = !mergeEnv || mergeEnv[0] != '0';
+		cemuLog_log(LogType::Force, "Vulkan: Merging of renderpasses: {}", m_featureControl.mergeRenderPasses ? "enabled" : "disabled");
 	}
 
 	if (const char* statsEnv = getenv("CEMU_VK_PASS_STATS"))
@@ -3569,11 +3572,18 @@ void VulkanRenderer::rendertarget_deleteCachedFBO(LatteCachedFBO* cfbo)
 {
 	if (cfbo == m_state.activeFBO)
 		m_state.activeFBO = nullptr;
+	if (cfbo == m_state.unmergedFBO)
+		m_state.unmergedFBO = nullptr;
+	if (cfbo == m_state.activeRenderpassFBO)
+		m_state.activeRenderpassFBODeleted = true;
 }
 
 void VulkanRenderer::rendertarget_bindFramebufferObject(LatteCachedFBO* cfbo)
 {
 	m_state.activeFBO = (CachedFBOVk*)cfbo;
+	m_state.unmergedFBO = nullptr;
+	m_state.isMergedDraw = false;
+	m_state.mergedBlockedColorMask = 0;
 }
 
 void* VulkanRenderer::texture_acquireTextureUploadBuffer(uint32 size)

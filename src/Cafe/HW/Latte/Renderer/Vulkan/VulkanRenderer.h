@@ -372,6 +372,10 @@ private:
 
 		// rendertarget
 		CachedFBOVk* activeFBO{}; // the FBO active for the emulated GPU
+		// if the current draw is merged into the active renderpass, then activeFBO is the FBO of that renderpass and these are set
+		CachedFBOVk* unmergedFBO{}; // the original FBO
+		bool isMergedDraw{};
+		uint8 mergedBlockedColorMask{}; // color attachments of activeFBO which are not part of the original FBO
 
 		// command buffer
 		VkCommandBuffer currentCommandBuffer{};
@@ -381,6 +385,7 @@ private:
 
 		// renderpass
 		CachedFBOVk* activeRenderpassFBO{}; // the FBO of the currently active Vulkan renderpass
+		bool activeRenderpassFBODeleted{};
 
 		// drawcall state
 		PipelineInfo* activePipelineInfo{ nullptr };
@@ -508,6 +513,7 @@ private:
 		bool overlapSubmits{ false }; // allow vertex work to overlap with fragment work of previously submitted command buffers. Requires optimizeForTileBasedGPU
 		bool queriesInsideRenderPass{ false }; // dont split renderpasses for occlusion queries. Requires optimizeForTileBasedGPU and VK_EXT_host_query_reset
 		bool batchStreamoutCopies{ false }; // collect streamout copies until the renderpass ends or the data is needed. Requires optimizeForTileBasedGPU
+		bool mergeRenderPasses{ false }; // stay in the active renderpass if a draw uses a subset of its attachments. Requires optimizeForTileBasedGPU
 		bool relocateBuffers{ false }; // move cached buffers instead of overwriting them while they are in use. Requires optimizeForTileBasedGPU
 		bool optimizeForTileBasedGPU{ false }; // avoid renderpass splits and fragment->vertex dependencies, both are very expensive on tile-based GPUs
 
@@ -554,6 +560,9 @@ private:
 
 	// drawcall emulation
 	PipelineInfo* draw_createGraphicsPipeline(uint32 indexCount);
+	PipelineInfo* draw_getPipelineAndMergeRenderPass(uint32 indexCount);
+	PipelineInfo* draw_tryMergeIntoActiveRenderPass(uint32 indexCount);
+	uint64 draw_calculateMergedPipelineHash(uint64 pipelineHash) const;
 	PipelineInfo* draw_getOrCreateGraphicsPipeline(uint32 indexCount);
 
 	void draw_updateVkBlendConstants();
@@ -609,6 +618,16 @@ private:
 	bool m_renderPassStatsEnabled{};
 	uint32 m_renderPassStatsFrames{};
 	std::array<uint32, (size_t)RenderPassEndReason::Count> m_renderPassStats{};
+	struct
+	{
+		uint32 merged; // number of avoided target changes
+		// not merged because of:
+		uint32 differentSize;
+		uint32 differentTargets; // both renderpasses have attachments at the same slot, but they aren't the same
+		uint32 additionalTargets; // compatible, but the draw needs attachments which the active renderpass doesn't have
+		uint32 sampled; // the draw reads an attachment of the active renderpass or a texture with pending writes
+		uint32 pipelineNotReady;
+	}m_renderPassMergeStats{};
 	void sync_RenderPassLoadTextures(CachedFBOVk* fboVk);
 	void sync_RenderPassStoreTextures(CachedFBOVk* fboVk);
 
