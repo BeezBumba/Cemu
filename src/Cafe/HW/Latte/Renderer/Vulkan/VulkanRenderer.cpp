@@ -4039,6 +4039,22 @@ uint32 VulkanRenderer::bufferCache_getLastUse(uint32 offset, uint32 size) const
 	return lastUse;
 }
 
+// overwriting a range which is already used by the current command buffer requires a renderpass split and a transfer
+bool VulkanRenderer::bufferCache_preferRelocation(uint32 offset, uint32 size)
+{
+	return m_featureControl.optimizeForTileBasedGPU && bufferCache_getLastUse(offset, size) > m_numSubmittedCmdBuffers;
+}
+
+uint64 VulkanRenderer::bufferCache_getCurrentUseId()
+{
+	return GetCurrentCommandBufferId();
+}
+
+bool VulkanRenderer::bufferCache_hasUseFinished(uint64 useId)
+{
+	return HasCommandBufferFinished(useId);
+}
+
 // upload data in a separate command buffer which executes before the current one
 // only valid if the current command buffer has not accessed the destination range yet
 void VulkanRenderer::bufferCache_uploadBeforeCurrentCommandBuffer(uint8* buffer, uint32 size, uint32 bufferOffset)

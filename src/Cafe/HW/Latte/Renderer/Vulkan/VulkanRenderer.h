@@ -339,6 +339,9 @@ public:
 	void bufferCache_uploadBeforeCurrentCommandBuffer(uint8* buffer, uint32 size, uint32 bufferOffset);
 	void bufferCache_markRangeUsed(uint32 offset, uint32 size);
 	uint32 bufferCache_getLastUse(uint32 offset, uint32 size) const;
+	bool bufferCache_preferRelocation(uint32 offset, uint32 size) override;
+	uint64 bufferCache_getCurrentUseId() override;
+	bool bufferCache_hasUseFinished(uint64 useId) override;
 
 	void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) override;
 	void buffer_bindVertexStrideWorkaroundBuffer(VkBuffer fixedBuffer, uint32 offset, uint32 bufferIndex, uint32 size);

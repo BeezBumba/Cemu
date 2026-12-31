@@ -2,6 +2,7 @@
 #include "util/ChunkedHeap/ChunkedHeap.h"
 #include "util/helpers/fspinlock.h"
 #include "config/ActiveSettings.h"
+#include <deque>
 
 #define CACHE_PAGE_SIZE		0x400
 #define CACHE_PAGE_SIZE_M1	(CACHE_PAGE_SIZE-1)
@@ -1011,7 +1012,7 @@ public:
 				{
 					// upload range
 					if (uploadData)
-						uploadPages(uploadPageBegin, basePageIndex + i);
+						uploadPages(uploadPageBegin, basePageIndex + i, basePageIndex + numPages);
 					uploadPageBegin = -1;
 				}
 				// check if hash changed
@@ -1043,7 +1044,7 @@ public:
 				{
 					// upload range
 					if (uploadData)
-						uploadPages(uploadPageBegin, basePageIndex + i);
+						uploadPages(uploadPageBegin, basePageIndex + i, basePageIndex + numPages);
 					uploadPageBegin = -1;
 				}
 			}
@@ -1052,7 +1053,7 @@ public:
 		if (uploadPageBegin != -1)
 		{
 			if (uploadData)
-				uploadPages(uploadPageBegin, basePageIndex + numPages);
+				uploadPages(uploadPageBegin, basePageIndex + numPages, basePageIndex + numPages);
 		}
 	}
 
@@ -1252,9 +1253,47 @@ private:
 		}
 	}
 
-	void uploadPages(uint32 firstPage, uint32 lastPagePlusOne)
+	// if part of the range is still used by the commands which are currently being recorded, then move this node to a new location in the cache
+	// the old location keeps its data and is released once the GPU is done with it
+	// pages in range firstPage to checkedPagesEnd are updated from RAM. All other pages must still match the data in the cache
+	bool uploadPagesViaRelocation(uint32 firstPage, uint32 lastPagePlusOne, uint32 checkedPagesEnd)
+	{
+		const uint32 nodeSize = m_rangeEnd - m_rangeBegin;
+		if (nodeSize > RELOCATION_MAX_NODE_SIZE || m_hasStreamoutData)
+			return false;
+		if (!g_renderer->bufferCache_preferRelocation(m_cacheOffset + firstPage * CACHE_PAGE_SIZE, (lastPagePlusOne - firstPage) * CACHE_PAGE_SIZE))
+			return false;
+		if (s_relocatedMemorySize + nodeSize > RELOCATION_MAX_PENDING_SIZE)
+			return false;
+		if (s_pageUploadBuffer.size() < nodeSize)
+			s_pageUploadBuffer.resize(nodeSize);
+		// work on a copy since the game can modify the memory at any time
+		memcpy(s_pageUploadBuffer.data(), memory_getPointerFromPhysicalOffset(m_rangeBegin), nodeSize);
+		const uint32 numPages = nodeSize / CACHE_PAGE_SIZE;
+		uint64 pageHashes[RELOCATION_MAX_NODE_SIZE / CACHE_PAGE_SIZE];
+		for (uint32 i = 0; i < numPages; i++)
+		{
+			pageHashes[i] = hashPage(s_pageUploadBuffer.data() + i * CACHE_PAGE_SIZE);
+			if ((i < firstPage || i >= checkedPagesEnd) && pageHashes[i] != m_pageInfo[i].hash)
+				return false; // modified, but the game didn't request this page to be updated yet
+		}
+		uint32 newOffset;
+		if (!g_gpuBufferHeap->allocOffset(nodeSize, CACHE_PAGE_SIZE, newOffset))
+			return false;
+		s_relocatedMemory.push_back({ g_renderer->bufferCache_getCurrentUseId(), m_cacheOffset, nodeSize });
+		s_relocatedMemorySize += nodeSize;
+		m_cacheOffset = newOffset;
+		for (uint32 i = 0; i < numPages; i++)
+			m_pageInfo[i].hash = pageHashes[i];
+		g_renderer->bufferCache_upload(s_pageUploadBuffer.data(), nodeSize, newOffset);
+		return true;
+	}
+
+	void uploadPages(uint32 firstPage, uint32 lastPagePlusOne, uint32 checkedPagesEnd)
 	{
 		cemu_assert_debug(lastPagePlusOne > firstPage);
+		if (uploadPagesViaRelocation(firstPage, lastPagePlusOne, checkedPagesEnd))
+			return;
 		uint32 uploadRangeBegin = m_rangeBegin + firstPage * CACHE_PAGE_SIZE;
 		uint32 uploadRangeEnd = m_rangeBegin + lastPagePlusOne * CACHE_PAGE_SIZE;
 		cemu_assert_debug(uploadRangeEnd > uploadRangeBegin);
@@ -1420,6 +1459,18 @@ private:
 	static inline uint64 c_fullStreamoutPageHash = genStreamoutPageHash();
 	static std::vector<uint32> g_deallocateQueue;
 
+	// previous locations of relocated nodes, in order of use id
+	struct RelocatedMemory
+	{
+		uint64 useId;
+		uint32 offset;
+		uint32 size;
+	};
+	static constexpr uint32 RELOCATION_MAX_NODE_SIZE = 64 * 1024;
+	static constexpr uint32 RELOCATION_MAX_PENDING_SIZE = 16 * 1024 * 1024;
+	static inline std::deque<RelocatedMemory> s_relocatedMemory;
+	static inline uint32 s_relocatedMemorySize = 0;
+
 public:
     static void UnloadAll()
     {
@@ -1435,6 +1486,10 @@ public:
             delete it;
         s_allCacheNodes.clear();
         g_deallocateQueue.clear();
+        for (auto& it : s_relocatedMemory)
+            g_gpuBufferHeap->freeOffset(it.offset);
+        s_relocatedMemory.clear();
+        s_relocatedMemorySize = 0;
     }
 
 	static void ProcessDeallocations()
@@ -1442,6 +1497,12 @@ public:
 		for(auto& itr : g_deallocateQueue)
 			g_gpuBufferHeap->freeOffset(itr);
 		g_deallocateQueue.clear();
+		while (!s_relocatedMemory.empty() && g_renderer->bufferCache_hasUseFinished(s_relocatedMemory.front().useId))
+		{
+			g_gpuBufferHeap->freeOffset(s_relocatedMemory.front().offset);
+			s_relocatedMemorySize -= s_relocatedMemory.front().size;
+			s_relocatedMemory.pop_front();
+		}
 	}
 
 	// drops everything from the cache that isn't considered in use or unrestorable due to containing streamout data
