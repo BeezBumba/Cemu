@@ -228,6 +228,9 @@ void VulkanRenderer::DetermineVendor()
 		const char* overlapEnv = getenv("CEMU_VK_SUBMIT_OVERLAP"); // set to 0 to disable for testing
 		m_featureControl.overlapSubmits = !overlapEnv || overlapEnv[0] != '0';
 		cemuLog_log(LogType::Force, "Vulkan: Overlapping submits: {}", m_featureControl.overlapSubmits ? "enabled" : "disabled");
+		const char* relocateEnv = getenv("CEMU_VK_BUFFER_RELOCATE"); // set to 0 to disable for testing
+		m_featureControl.relocateBuffers = !relocateEnv || relocateEnv[0] != '0';
+		cemuLog_log(LogType::Force, "Vulkan: Buffer relocation: {}", m_featureControl.relocateBuffers ? "enabled" : "disabled");
 	}
 
 	cemuLog_log(LogType::Force, "Using GPU: {}", properties.properties.deviceName);
@@ -4054,6 +4057,22 @@ uint32 VulkanRenderer::bufferCache_getLastUse(uint32 offset, uint32 size) const
 	for (size_t i = firstPage; i < endPage; i++)
 		lastUse = std::max(lastUse, m_bufferCachePageLastUse[i]);
 	return lastUse;
+}
+
+// overwriting a range which is already used by the current command buffer requires a renderpass split and a transfer
+bool VulkanRenderer::bufferCache_preferRelocation(uint32 offset, uint32 size)
+{
+	return m_featureControl.relocateBuffers && bufferCache_getLastUse(offset, size) > m_numSubmittedCmdBuffers;
+}
+
+uint64 VulkanRenderer::bufferCache_getCurrentUseId()
+{
+	return GetCurrentCommandBufferId();
+}
+
+bool VulkanRenderer::bufferCache_hasUseFinished(uint64 useId)
+{
+	return HasCommandBufferFinished(useId);
 }
 
 // upload data in a separate command buffer which executes before the current one

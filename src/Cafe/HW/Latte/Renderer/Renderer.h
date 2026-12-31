@@ -130,6 +130,10 @@ public:
 	virtual void bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset) = 0;
 	virtual void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) = 0;
 	virtual void bufferCache_copyStreamoutToMainBuffer(uint32 srcOffset, uint32 dstOffset, uint32 size) = 0;
+	// optional, lets the buffer cache move data to a new location if overwriting it in place would be expensive
+	virtual bool bufferCache_preferRelocation(uint32 offset, uint32 size) { return false; } // true if the range is accessed by commands which are currently being recorded
+	virtual uint64 bufferCache_getCurrentUseId() { return 0; } // identifies the commands which are currently being recorded
+	virtual bool bufferCache_hasUseFinished(uint64 useId) { return true; }
 
 	struct BindBufferParam
 	{
