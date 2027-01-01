@@ -99,6 +99,11 @@ void LatteTextureReadback_Initate(LatteTextureView* textureView)
 	sTextureScheduledReadbacks.emplace_back(queueEntry);
 }
 
+bool LatteTextureReadback_HasActiveTransfers()
+{
+	return !sTextureActiveReadbackQueue.empty();
+}
+
 void LatteTextureReadback_UpdateFinishedTransfers(bool forceFinish)
 {
 	if (forceFinish)

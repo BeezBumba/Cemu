@@ -52,6 +52,7 @@ public:
 
 	VkPipelineLayout m_pipelineLayout;
 	VKRObjectRenderPass* m_renderPassObj{};
+	uint8 m_blockedColorAttachmentMask{}; // color attachments of the renderpass which must not be written. Set before calling InitFromCurrentGPUState
 	bool m_requestRobustBufferAccess{false};
 
 	/* shader stages */

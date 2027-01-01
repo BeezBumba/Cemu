@@ -250,7 +250,7 @@ public:
 	void ProcessFinishedCommandBuffers();
 	void WaitForNextFinishedCommandBuffer();
 	void SubmitCommandBuffer(VkSemaphore signalSemaphore = VK_NULL_HANDLE, VkSemaphore waitSemaphore = VK_NULL_HANDLE);
-	void RequestSubmitSoon();
+	void RequestSubmitSoon(bool canWaitForRenderPassEnd = false);
 	void RequestSubmitOnIdle();
 
 	// command buffer synchronization
@@ -336,6 +336,14 @@ public:
 	void bufferCache_init(const sint32 bufferSize) override;
 	void bufferCache_upload(uint8* buffer, sint32 size, uint32 bufferOffset) override;
 	void bufferCache_copy(uint32 srcOffset, uint32 dstOffset, uint32 size) override;
+	void bufferCache_uploadBeforeCurrentCommandBuffer(uint8* buffer, uint32 size, uint32 bufferOffset);
+	void bufferCache_markRangeUsed(uint32 offset, uint32 size);
+	uint32 bufferCache_getLastUse(uint32 offset, uint32 size) const;
+	void bufferCache_flushStreamoutCopies();
+	bool bufferCache_hasPendingStreamoutCopy(uint32 dstOffset, uint32 size) const;
+	bool bufferCache_preferRelocation(uint32 offset, uint32 size) override;
+	uint64 bufferCache_getCurrentUseId() override;
+	bool bufferCache_hasUseFinished(uint64 useId) override;
 
 	void buffer_bindVertexBuffers(std::span<BindBufferParam> bindings) override;
 	void buffer_bindVertexStrideWorkaroundBuffer(VkBuffer fixedBuffer, uint32 offset, uint32 bufferIndex, uint32 size);
@@ -364,6 +372,10 @@ private:
 
 		// rendertarget
 		CachedFBOVk* activeFBO{}; // the FBO active for the emulated GPU
+		// if the current draw is merged into the active renderpass, then activeFBO is the FBO of that renderpass and these are set
+		CachedFBOVk* unmergedFBO{}; // the original FBO
+		bool isMergedDraw{};
+		uint8 mergedBlockedColorMask{}; // color attachments of activeFBO which are not part of the original FBO
 
 		// command buffer
 		VkCommandBuffer currentCommandBuffer{};
@@ -373,6 +385,7 @@ private:
 
 		// renderpass
 		CachedFBOVk* activeRenderpassFBO{}; // the FBO of the currently active Vulkan renderpass
+		bool activeRenderpassFBODeleted{};
 
 		// drawcall state
 		PipelineInfo* activePipelineInfo{ nullptr };
@@ -420,6 +433,7 @@ private:
 
 		// invalidation / flushing
 		uint64 currentFlushIndex{0};
+		uint64 vertexStageSyncedFlushIndex{0}; // rendertarget writes with a flush index below this are visible to vertex/geometry shaders
 		bool colorBufferSyncPending{false}; // guest color-buffer sync since the previous draw; survives command-buffer resets
 		bool requestFlush{ false }; // flush after every draw operation. The renderpass dependencies dont handle dependencies across multiple drawcalls inside a single renderpass
 
@@ -468,6 +482,7 @@ private:
 			bool present_wait = false; // VK_KHR_present_wait
 			bool depth_clip_enable = false; // VK_EXT_depth_clip_enable
 			bool pipeline_robustness = false; // VK_EXT_pipeline_robustness
+			bool host_query_reset = false; // VK_EXT_host_query_reset
 			bool vertex_attribute_divisor = false; // VK_KHR_vertex_attribute_divisor (with supportsNonZeroFirstInstance, vertexAttributeInstanceRateDivisor and maxVertexAttribDivisor >= 0xFFFF)
 			bool attachment_feedback_loop_layout = false; // VK_EXT_attachment_feedback_loop_layout
 			bool attachment_feedback_loop_dynamic_state = false; // VK_EXT_attachment_feedback_loop_dynamic_state (this is forced to false if VK_EXT_attachment_feedback_loop_layout is not supported)
@@ -495,6 +510,14 @@ private:
 		bool usingDebugMarkerTool{ false }; // validation layer or other tool capable of handling debug markers is used
 		bool usingTracingTool{ false }; // frame debugger or other API replaying tool is used
 		bool disableMultithreadedCompilation{ false }; // for old nvidia drivers
+		bool overlapSubmits{ false }; // allow vertex work to overlap with fragment work of previously submitted command buffers. Requires optimizeForTileBasedGPU
+		bool queriesInsideRenderPass{ false }; // dont split renderpasses for occlusion queries. Requires optimizeForTileBasedGPU and VK_EXT_host_query_reset
+		bool batchStreamoutCopies{ false }; // collect streamout copies until the renderpass ends or the data is needed. Requires optimizeForTileBasedGPU
+		bool earlySubmits{ false }; // submit earlier if the GPU has no work left. Requires overlapSubmits
+		bool relaxCopyBarriers{ false }; // dont let vertex stages wait for texture copies unless they read the texture. Requires optimizeForTileBasedGPU
+		bool mergeRenderPasses{ false }; // stay in the active renderpass if a draw uses a subset of its attachments. Requires optimizeForTileBasedGPU
+		bool relocateBuffers{ false }; // move cached buffers instead of overwriting them while they are in use. Requires optimizeForTileBasedGPU
+		bool optimizeForTileBasedGPU{ false }; // avoid renderpass splits and fragment->vertex dependencies, both are very expensive on tile-based GPUs
 
 	}m_featureControl{};
 	static bool CheckDeviceExtensionSupport(const VkPhysicalDevice device, FeatureControl& info);
@@ -539,13 +562,37 @@ private:
 
 	// drawcall emulation
 	PipelineInfo* draw_createGraphicsPipeline(uint32 indexCount);
+	PipelineInfo* draw_getPipelineAndMergeRenderPass(uint32 indexCount);
+	PipelineInfo* draw_tryMergeIntoActiveRenderPass(uint32 indexCount);
+	bool draw_mayContinueActiveRenderPass() const;
+	uint64 draw_calculateMergedPipelineHash(uint64 pipelineHash) const;
 	PipelineInfo* draw_getOrCreateGraphicsPipeline(uint32 indexCount);
 
 	void draw_updateVkBlendConstants();
 	void draw_updateDepthBias(bool forceUpdate);
 
 	void draw_setRenderPass();
-	void draw_endRenderPass();
+	enum class RenderPassEndReason : uint8
+	{
+		Other,
+		TargetChange,
+		SelfDependency,
+		VertexTexture,
+		SplitSkipped,
+		BufferUpload,
+		BufferCopy,
+		Streamout,
+		Query,
+		SurfaceCopy,
+		TextureCopy,
+		TextureClear,
+		TextureUpload,
+		Readback,
+		Submit,
+		Count
+	};
+	void draw_endRenderPass(RenderPassEndReason reason = RenderPassEndReason::Other);
+	void renderPassStats_endFrame();
 
 	void draw_beginSequence() override;
 	void draw_execute(uint32 baseVertex, uint32 baseInstance, uint32 instanceCount, uint32 count, MPTR indexDataMPTR, Latte::LATTE_VGT_DMA_INDEX_TYPE::E_INDEX_TYPE indexType, const LatteDrawcallContext& drawcallContext) override;
@@ -562,6 +609,31 @@ private:
 
 	// draw synchronization helper
 	void sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass = false);
+	bool sync_vertexStageHasPendingWrites() const;
+	bool sync_hasPendingCopyWrite(const LatteTextureVk* texture) const;
+	// set if ending the active renderpass was avoided (only if optimizeForTileBasedGPU is set)
+	// PanVK exposes VK_EXT_attachment_feedback_loop_layout, but texture reads don't see attachment writes of the same renderpass
+	// so if a later drawcall samples an active attachment, the renderpass has to be split after all
+	bool m_renderPassSplitSkipped{};
+	// streamout copies (xfb ringbuffer -> buffer cache) which are recorded as soon as the active renderpass ends. Always empty if there is no active renderpass
+	std::vector<VkBufferCopy> m_pendingStreamoutCopies;
+	VkDeviceSize m_pendingStreamoutCopySize{};
+	// optional statistics about why renderpasses end, enabled with CEMU_VK_PASS_STATS=1
+	bool m_renderPassStatsEnabled{};
+	uint32 m_renderPassStatsFrames{};
+	std::array<uint32, (size_t)RenderPassEndReason::Count> m_renderPassStats{};
+	struct
+	{
+		uint32 merged; // number of merged draw sequences, higher than the number of avoided renderpass splits
+		// not merged because of:
+		uint32 differentSize;
+		uint32 differentTargets; // both renderpasses have attachments at the same slot, but they aren't the same
+		uint32 additionalTargets; // compatible, but the draw needs attachments which the active renderpass doesn't have
+		uint32 sampled; // the draw reads an attachment of the active renderpass or a texture with pending writes
+		uint32 pipelineNotReady;
+	}m_renderPassMergeStats{};
+	std::map<std::string, uint32> m_textureCopyStats; // only used if m_renderPassStatsEnabled is set
+	uint32 m_textureCopyStatsLogCount{};
 	void sync_RenderPassLoadTextures(CachedFBOVk* fboVk);
 	void sync_RenderPassStoreTextures(CachedFBOVk* fboVk);
 
@@ -593,6 +665,8 @@ private:
 	void occlusionQuery_updateState() override;
 	void occlusionQuery_notifyEndCommandBuffer();
 	void occlusionQuery_notifyBeginCommandBuffer();
+	void occlusionQuery_resumeInRenderPass(); // only used if queriesInsideRenderPass is set
+	void occlusionQuery_suspendInRenderPass();
 
 private:
 	std::vector<const char*> m_layerNames;
@@ -628,11 +702,17 @@ private:
 	// buffer cache (attributes, uniforms and streamout)
 	VkBuffer m_bufferCache = VK_NULL_HANDLE;
 	VkDeviceMemory m_bufferCacheMemory = VK_NULL_HANDLE;
+	uint8* m_bufferCacheMappedPtr{}; // only set if overlapSubmits is enabled and the memory is host visible and coherent
+	// tracks which command buffer last accessed each page of the buffer cache (command buffer id + 1, zero if never used. Only used if optimizeForTileBasedGPU is set)
+	// uploads to pages not accessed by the current command buffer can be executed ahead of it and thus don't have to interrupt the active renderpass
+	static constexpr uint32 BUFFER_CACHE_TRACKING_PAGE_BITS = 10;
+	std::vector<uint32> m_bufferCachePageLastUse;
 
 	// texture readback
 	VkBuffer m_textureReadbackBuffer = VK_NULL_HANDLE;
 	VkDeviceMemory m_textureReadbackBufferMemory = VK_NULL_HANDLE;
 	uint8* m_textureReadbackBufferPtr = nullptr;
+	bool m_textureReadbackRequiresInvalidate = false;
 	uint32 m_textureReadbackBufferWriteIndex = 0;
 
 	// placeholder objects to simulate NULL buffers and textures
@@ -669,6 +749,8 @@ private:
 	std::array<size_t, kCommandBufferPoolSize> m_cmdBufferUniformRingbufIndices {}; // read index in the uniform ringbuffer after the command buffer finishes
 	std::array<VkFence, kCommandBufferPoolSize> m_cmdBufferFences;
 	std::array<VkCommandBuffer, kCommandBufferPoolSize> m_commandBuffers;
+	std::array<VkCommandBuffer, kCommandBufferPoolSize> m_uploadCommandBuffers{}; // executed right before the command buffer with the same index. Only allocated if optimizeForTileBasedGPU is set
+	bool m_uploadCommandBufferActive{false}; // true if the upload command buffer for the current command buffer is recording
 	std::array<VkSemaphore, kCommandBufferPoolSize> m_commandBufferSemaphores;
 
 	VkSemaphore GetLastSubmittedCmdBufferSemaphore()
@@ -681,6 +763,21 @@ private:
 
 	uint32 m_recordedDrawcalls{}; // number of drawcalls recorded into current command buffer
 	uint32 m_submitThreshold{}; // submit current buffer if recordedDrawcalls exceeds this number
+	static constexpr uint32 DEFAULT_SUBMIT_THRESHOLD = 300;
+	bool m_submitSoonRequested{}; // set if something is waiting for the result of the current command buffer
+	bool m_submitAtRenderPassEnd{}; // threshold was reached, submit as soon as the active renderpass ends. Only used if overlapSubmits is set
+	bool m_fullSyncOnNextSubmit{}; // the current command buffer accesses buffers with untracked vertex stage dependencies (streamout). Only used if overlapSubmits is set
+	size_t m_uniformRingbufIndexAtBegin{}; // write index of the uniform ringbuffer when the current command buffer was started
+	void submit_beginBarrier(VkCommandBuffer commandBuffer, bool includeVertexStages);
+	bool submit_canDeferToRenderPassEnd() const;
+	// early submits: if the GPU runs out of work then don't wait until the regular drawcall threshold is reached
+	static constexpr uint32 EARLY_SUBMIT_MIN_DRAWS = 32;
+	static constexpr uint32 EARLY_SUBMIT_MIN_DRAWS_IN_PASS = 128; // higher because it splits the renderpass
+	static constexpr uint32 EARLY_SUBMIT_MAX_PER_FRAME = 12;
+	uint32 m_earlySubmitsInFrame{};
+	uint32 m_earlySubmitStats{};
+	std::chrono::steady_clock::time_point m_earlySubmitLastCheck{};
+	bool submit_shouldSubmitEarly(bool splitsRenderPass);
 	bool m_submitOnIdle{}; // submit current buffer if Latte command processor goes into idle state (no more commands or waiting for externally signaled condition)
 
 	// drawcall handling
@@ -720,7 +817,9 @@ private:
 		VkBuffer bufferQueryResults;
 		VkDeviceMemory memoryQueryResults;
 		uint64* ptrQueryResults;
+		bool requiresInvalidate{false};
 		std::vector<uint16> list_availableQueryIndices;
+		class LatteQueryObjectVk* activeQuery{}; // only used if queriesInsideRenderPass is set
 	}m_occlusionQueries;
 
 	// barrier
@@ -954,6 +1053,45 @@ private:
 		barrier_image<TSrcSyncOp, TDstSyncOp>(imageVk, subresourceRange, vkTexture->GetImageLayout(subresourceRange), newLayout);
 
 		vkTexture->SetImageLayout(subresourceRange, newLayout);
+	}
+
+	// combined barrier for the source and destination image of a copy. On tile-based GPUs every separate barrier stalls all queues
+	// srcVertexStages/dstVertexStages: If false then vertex and geometry stages are excluded from the barrier
+	template<uint32 TSrcSyncOpA, uint32 TSrcSyncOpB, uint32 TDstSyncOp>
+	void barrier_imagePair(LatteTextureVk* textureA, const VkImageSubresourceLayers& layersA, VkImageLayout newLayoutA, LatteTextureVk* textureB, const VkImageSubresourceLayers& layersB, VkImageLayout newLayoutB, bool srcVertexStages = true, bool dstVertexStages = true)
+	{
+		cemu_assert_debug(textureA != textureB);
+		VkPipelineStageFlags srcStagesA = 0;
+		VkPipelineStageFlags srcStagesB = 0;
+		VkPipelineStageFlags dstStages = 0;
+		VkImageMemoryBarrier barriers[2]{};
+		barrier_calcStageAndMask<TSrcSyncOpA>(srcStagesA, barriers[0].srcAccessMask);
+		barrier_calcStageAndMask<TSrcSyncOpB>(srcStagesB, barriers[1].srcAccessMask);
+		auto initBarrier = [&](VkImageMemoryBarrier& barrier, LatteTextureVk* texture, const VkImageSubresourceLayers& layers, VkImageLayout newLayout)
+		{
+			barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			barrier_calcStageAndMask<TDstSyncOp>(dstStages, barrier.dstAccessMask);
+			barrier.image = texture->GetImageObj()->m_image;
+			barrier.subresourceRange.aspectMask = layers.aspectMask;
+			barrier.subresourceRange.baseArrayLayer = layers.baseArrayLayer;
+			barrier.subresourceRange.layerCount = layers.layerCount;
+			barrier.subresourceRange.baseMipLevel = layers.mipLevel;
+			barrier.subresourceRange.levelCount = 1;
+			barrier.oldLayout = texture->GetImageLayout(barrier.subresourceRange);
+			barrier.newLayout = newLayout;
+			texture->SetImageLayout(barrier.subresourceRange, newLayout);
+		};
+		initBarrier(barriers[0], textureA, layersA, newLayoutA);
+		initBarrier(barriers[1], textureB, layersB, newLayoutB);
+		VkPipelineStageFlags srcStages = srcStagesA | srcStagesB;
+		const VkPipelineStageFlags vertexStages = m_graphicsShaderStageMask & ~VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		if (!srcVertexStages)
+			srcStages &= ~vertexStages;
+		if (!dstVertexStages)
+			dstStages &= ~vertexStages;
+		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStages, dstStages, 0, 0, nullptr, 0, nullptr, 2, barriers);
 	}
 
 

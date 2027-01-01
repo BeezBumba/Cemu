@@ -2,11 +2,14 @@
 #include "util/ChunkedHeap/ChunkedHeap.h"
 #include "util/helpers/fspinlock.h"
 #include "config/ActiveSettings.h"
+#include "Cafe/HW/Latte/Core/LatteBufferCache.h"
+#include <deque>
 
 #define CACHE_PAGE_SIZE		0x400
 #define CACHE_PAGE_SIZE_M1	(CACHE_PAGE_SIZE-1)
 
 uint32 g_currentCacheChronon = 0;
+LatteBufferCacheRelocationStats g_bufferCacheRelocationStats{};
 
 template<typename TRangeType, typename TNodeObject>
 class IntervalTree
@@ -1011,7 +1014,7 @@ public:
 				{
 					// upload range
 					if (uploadData)
-						uploadPages(uploadPageBegin, basePageIndex + i);
+						uploadPages(uploadPageBegin, basePageIndex + i, basePageIndex + numPages);
 					uploadPageBegin = -1;
 				}
 				// check if hash changed
@@ -1022,7 +1025,10 @@ public:
 					// for pages that contain streamout data we do uploads with a much smaller granularity
 					// and skip uploading any data that is marked with streamout filler bytes
 					if (!uploadPageWithStreamoutFiltered(basePageIndex + i))
+					{
 						pageInfo->hasStreamoutData = false; // all streamout data was replaced
+						pageInfo->uploadedData.clear();
+					}
 				}
 				pagePtr += CACHE_PAGE_SIZE;
 				pageInfo++;
@@ -1043,7 +1049,7 @@ public:
 				{
 					// upload range
 					if (uploadData)
-						uploadPages(uploadPageBegin, basePageIndex + i);
+						uploadPages(uploadPageBegin, basePageIndex + i, basePageIndex + numPages);
 					uploadPageBegin = -1;
 				}
 			}
@@ -1052,7 +1058,7 @@ public:
 		if (uploadPageBegin != -1)
 		{
 			if (uploadData)
-				uploadPages(uploadPageBegin, basePageIndex + numPages);
+				uploadPages(uploadPageBegin, basePageIndex + numPages, basePageIndex + numPages);
 		}
 	}
 
@@ -1162,6 +1168,8 @@ private:
 	{
 		uint64 hash{ 0 };
 		bool hasStreamoutData{ false };
+		// only for pages with streamout data. Copy of the RAM data (including streamout signatures) that the cache is in sync with. Empty if unknown
+		std::vector<uint8> uploadedData;
 	};
 
 	MPTR m_rangeBegin;
@@ -1252,9 +1260,66 @@ private:
 		}
 	}
 
-	void uploadPages(uint32 firstPage, uint32 lastPagePlusOne)
+	// if part of the range is still used by the commands which are currently being recorded, then move this node to a new location in the cache
+	// the old location keeps its data and is released once the GPU is done with it
+	// pages in range firstPage to checkedPagesEnd are updated from RAM. All other pages must still match the data in the cache
+	bool uploadPagesViaRelocation(uint32 firstPage, uint32 lastPagePlusOne, uint32 checkedPagesEnd)
+	{
+		const uint32 nodeSize = m_rangeEnd - m_rangeBegin;
+		if (!g_renderer->bufferCache_preferRelocation(m_cacheOffset + firstPage * CACHE_PAGE_SIZE, (lastPagePlusOne - firstPage) * CACHE_PAGE_SIZE))
+			return false;
+		if (m_hasStreamoutData)
+		{
+			g_bufferCacheRelocationStats.streamoutNode++;
+			return false;
+		}
+		if (nodeSize > RELOCATION_MAX_NODE_SIZE)
+		{
+			g_bufferCacheRelocationStats.nodeTooLarge++;
+			return false;
+		}
+		if (s_relocatedMemorySize + nodeSize > RELOCATION_MAX_PENDING_SIZE)
+		{
+			g_bufferCacheRelocationStats.outOfMemory++;
+			return false;
+		}
+		if (s_pageUploadBuffer.size() < nodeSize)
+			s_pageUploadBuffer.resize(nodeSize);
+		// work on a copy since the game can modify the memory at any time
+		memcpy(s_pageUploadBuffer.data(), memory_getPointerFromPhysicalOffset(m_rangeBegin), nodeSize);
+		const uint32 numPages = nodeSize / CACHE_PAGE_SIZE;
+		uint64 pageHashes[RELOCATION_MAX_NODE_SIZE / CACHE_PAGE_SIZE];
+		for (uint32 i = 0; i < numPages; i++)
+		{
+			pageHashes[i] = hashPage(s_pageUploadBuffer.data() + i * CACHE_PAGE_SIZE);
+			if ((i < firstPage || i >= checkedPagesEnd) && pageHashes[i] != m_pageInfo[i].hash)
+			{
+				// modified, but the game didn't request this page to be updated yet
+				g_bufferCacheRelocationStats.pendingModification++;
+				return false;
+			}
+		}
+		uint32 newOffset;
+		if (!g_gpuBufferHeap->allocOffset(nodeSize, CACHE_PAGE_SIZE, newOffset))
+		{
+			g_bufferCacheRelocationStats.outOfMemory++;
+			return false;
+		}
+		g_bufferCacheRelocationStats.relocated++;
+		s_relocatedMemory.push_back({ g_renderer->bufferCache_getCurrentUseId(), m_cacheOffset, nodeSize });
+		s_relocatedMemorySize += nodeSize;
+		m_cacheOffset = newOffset;
+		for (uint32 i = 0; i < numPages; i++)
+			m_pageInfo[i].hash = pageHashes[i];
+		g_renderer->bufferCache_upload(s_pageUploadBuffer.data(), nodeSize, newOffset);
+		return true;
+	}
+
+	void uploadPages(uint32 firstPage, uint32 lastPagePlusOne, uint32 checkedPagesEnd)
 	{
 		cemu_assert_debug(lastPagePlusOne > firstPage);
+		if (uploadPagesViaRelocation(firstPage, lastPagePlusOne, checkedPagesEnd))
+			return;
 		uint32 uploadRangeBegin = m_rangeBegin + firstPage * CACHE_PAGE_SIZE;
 		uint32 uploadRangeEnd = m_rangeBegin + lastPagePlusOne * CACHE_PAGE_SIZE;
 		cemu_assert_debug(uploadRangeEnd > uploadRangeBegin);
@@ -1271,7 +1336,7 @@ private:
 		g_renderer->bufferCache_upload(s_pageUploadBuffer.data(), uploadRangeEnd - uploadRangeBegin, getBufferOffset(uploadRangeBegin));
 	}
 
-	// upload only non-streamout data of a single page
+	// upload only non-streamout data of a single page. Blocks which didn't change since the last upload are skipped
 	// returns true if at least one streamout 16-byte block is present
 	// also updates the page hash to match the uploaded data (strict match)
 	sint32 uploadPageWithStreamoutFiltered(uint32 pageIndex)
@@ -1285,17 +1350,25 @@ private:
 		uint64* pagePtrU64 = (uint64*)pageCopy;
 		m_pageInfo[pageIndex].hash = hashPage(pageCopy);
 		bool hasStreamoutBlocks = false;
+		std::vector<uint8>& uploadedData = m_pageInfo[pageIndex].uploadedData;
+		const uint8* prevData = uploadedData.empty() ? nullptr : uploadedData.data();
+		auto uploadBlocks = [&](uint32 uploadRelRangeBegin, uint32 uploadRelRangeEnd)
+		{
+			cemu_assert_debug(uploadRelRangeEnd > uploadRelRangeBegin);
+			const uint32 uploadOffset = getBufferOffset(pageBase + uploadRelRangeBegin);
+			if (g_renderer->bufferCache_preferRelocation(uploadOffset, uploadRelRangeEnd - uploadRelRangeBegin))
+				g_bufferCacheRelocationStats.streamoutPage++;
+			g_renderer->bufferCache_upload(pageCopy + uploadRelRangeBegin, uploadRelRangeEnd - uploadRelRangeBegin, uploadOffset);
+		};
 		for (sint32 i = 0; i < CACHE_PAGE_SIZE / 16; i++)
 		{
-			if (pagePtrU64[0] == c_streamoutSig0 && pagePtrU64[1] == c_streamoutSig1)
+			const bool isStreamoutBlock = pagePtrU64[0] == c_streamoutSig0 && pagePtrU64[1] == c_streamoutSig1;
+			if (isStreamoutBlock || (prevData && memcmp(prevData + i * 16, pagePtrU64, 16) == 0))
 			{
-				hasStreamoutBlocks = true;
+				hasStreamoutBlocks |= isStreamoutBlock;
 				if (blockBegin != -1)
 				{
-					uint32 uploadRelRangeBegin = blockBegin * 16;
-					uint32 uploadRelRangeEnd = i * 16;
-					cemu_assert_debug(uploadRelRangeEnd > uploadRelRangeBegin);
-					g_renderer->bufferCache_upload(pageCopy + uploadRelRangeBegin, uploadRelRangeEnd - uploadRelRangeBegin, getBufferOffset(pageBase + uploadRelRangeBegin));
+					uploadBlocks(blockBegin * 16, i * 16);
 					blockBegin = -1;
 				}
 				pagePtrU64 += 2;
@@ -1306,13 +1379,8 @@ private:
 			pagePtrU64 += 2;
 		}
 		if (blockBegin != -1)
-		{
-			uint32 uploadRelRangeBegin = blockBegin * 16;
-			uint32 uploadRelRangeEnd = CACHE_PAGE_SIZE;
-			cemu_assert_debug(uploadRelRangeEnd > uploadRelRangeBegin);
-			g_renderer->bufferCache_upload(pageCopy + uploadRelRangeBegin, uploadRelRangeEnd - uploadRelRangeBegin, getBufferOffset(pageBase + uploadRelRangeBegin));
-			blockBegin = -1;
-		}
+			uploadBlocks(blockBegin * 16, CACHE_PAGE_SIZE);
+		uploadedData.assign(pageCopy, pageCopy + CACHE_PAGE_SIZE);
 		return hasStreamoutBlocks;
 	}
 
@@ -1374,6 +1442,16 @@ private:
 
 		auto pageInfo = m_pageInfo.data() + pageIndex;
 		pageInfo->hasStreamoutData = true;
+		// the GPU overwrites this range, so if the game writes to it again then it always has to be uploaded
+		if (!pageInfo->uploadedData.empty())
+		{
+			uint64* uploadedPtr = (uint64*)(pageInfo->uploadedData.data() + (rangeBegin - pageRangeBegin));
+			for (uint32 i = 0; i < (rangeEnd - rangeBegin) / 16; i++)
+			{
+				uploadedPtr[i * 2 + 0] = c_streamoutSig0;
+				uploadedPtr[i * 2 + 1] = c_streamoutSig1;
+			}
+		}
 
 		// if the whole page is replaced we can use a cached hash
 		if (pageRangeBegin == rangeBegin && pageRangeEnd == rangeEnd)
@@ -1420,6 +1498,18 @@ private:
 	static inline uint64 c_fullStreamoutPageHash = genStreamoutPageHash();
 	static std::vector<uint32> g_deallocateQueue;
 
+	// previous locations of relocated nodes, in order of use id
+	struct RelocatedMemory
+	{
+		uint64 useId;
+		uint32 offset;
+		uint32 size;
+	};
+	static constexpr uint32 RELOCATION_MAX_NODE_SIZE = 64 * 1024;
+	static constexpr uint32 RELOCATION_MAX_PENDING_SIZE = 16 * 1024 * 1024;
+	static inline std::deque<RelocatedMemory> s_relocatedMemory;
+	static inline uint32 s_relocatedMemorySize = 0;
+
 public:
     static void UnloadAll()
     {
@@ -1435,6 +1525,10 @@ public:
             delete it;
         s_allCacheNodes.clear();
         g_deallocateQueue.clear();
+        for (auto& it : s_relocatedMemory)
+            g_gpuBufferHeap->freeOffset(it.offset);
+        s_relocatedMemory.clear();
+        s_relocatedMemorySize = 0;
     }
 
 	static void ProcessDeallocations()
@@ -1442,6 +1536,12 @@ public:
 		for(auto& itr : g_deallocateQueue)
 			g_gpuBufferHeap->freeOffset(itr);
 		g_deallocateQueue.clear();
+		while (!s_relocatedMemory.empty() && g_renderer->bufferCache_hasUseFinished(s_relocatedMemory.front().useId))
+		{
+			g_gpuBufferHeap->freeOffset(s_relocatedMemory.front().offset);
+			s_relocatedMemorySize -= s_relocatedMemory.front().size;
+			s_relocatedMemory.pop_front();
+		}
 	}
 
 	// drops everything from the cache that isn't considered in use or unrestorable due to containing streamout data

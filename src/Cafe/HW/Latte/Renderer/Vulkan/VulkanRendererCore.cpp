@@ -164,7 +164,7 @@ PipelineInfo* VulkanRenderer::draw_getCachedPipeline()
 	const auto pixelShader = LatteSHRC_GetActivePixelShader();
 	auto cachedFboVk = (CachedFBOVk*)m_state.activeFBO;
 
-	const uint64 stateHash = draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew);
+	const uint64 stateHash = draw_calculateMergedPipelineHash(draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew));
 
 	const auto innerit = it->second.find(stateHash);
 	if (innerit == it->second.cend())
@@ -240,7 +240,7 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 	auto cachedFboVk = (CachedFBOVk*)m_state.activeFBO;
 
 	uint64 minimalStateHash = draw_calculateMinimalGraphicsPipelineHash(fetchShader, LatteGPUState.contextNew);
-	uint64 pipelineHash = draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew);
+	uint64 pipelineHash = draw_calculateMergedPipelineHash(draw_calculateGraphicsPipelineHash(fetchShader, vertexShader, geometryShader, pixelShader, cachedFboVk->GetRenderPassObj(), LatteGPUState.contextNew));
 
 	// create PipelineInfo
 	auto vkFBO = (CachedFBOVk*)(VulkanRenderer::GetInstance()->m_state.activeFBO);
@@ -256,12 +256,16 @@ PipelineInfo* VulkanRenderer::draw_createGraphicsPipeline(uint32 indexCount)
 	PipelineCompiler* pipelineCompiler = new PipelineCompiler();
 
 	bool requiresRobustBufferAccess = PipelineCompiler::CalcRobustBufferAccessRequirement(vertexShader, pixelShader, geometryShader);
+	pipelineCompiler->m_blockedColorAttachmentMask = m_state.mergedBlockedColorMask;
 	pipelineCompiler->InitFromCurrentGPUState(pipelineInfo, LatteGPUState.contextNew, vkFBO->GetRenderPassObj(), requiresRobustBufferAccess);
-	pipelineCompiler->TrackAsCached(vsBaseHash, pipelineHash);
+	if (!m_state.isMergedDraw) // the cache recreates the attachments from GPU registers, which doesn't work for merged draws
+		pipelineCompiler->TrackAsCached(vsBaseHash, pipelineHash);
 
 	// use heuristics based on parameter patterns to determine if the current drawcall is essential (non-skipable)
 	bool allowAsyncCompile = false;
-	if (GetConfig().async_compile)
+	if (m_state.isMergedDraw)
+		allowAsyncCompile = true; // draws are not skipped, until the pipeline is ready they use a separate renderpass
+	else if (GetConfig().async_compile)
 		allowAsyncCompile = IsAsyncPipelineAllowed(indexCount);
 
 	if (allowAsyncCompile)
@@ -313,6 +317,139 @@ PipelineInfo* VulkanRenderer::draw_getOrCreateGraphicsPipeline(uint32 indexCount
 	//draw_debugPipelineHashState();
 
 	return draw_createGraphicsPipeline(indexCount);
+}
+
+uint64 VulkanRenderer::draw_calculateMergedPipelineHash(uint64 pipelineHash) const
+{
+	if (!m_state.isMergedDraw)
+		return pipelineHash;
+	return std::rotl<uint64>(pipelineHash, 11) + 0x9E3779B97F4A7C15ull * (uint64)(m_state.mergedBlockedColorMask + 1);
+}
+
+// returns true if the next draw uses the active renderpass or could be merged into it
+bool VulkanRenderer::draw_mayContinueActiveRenderPass() const
+{
+	CachedFBOVk* drawFBO = m_state.activeFBO;
+	CachedFBOVk* passFBO = m_state.activeRenderpassFBO;
+	if (!passFBO || !drawFBO || m_state.activeRenderpassFBODeleted)
+		return false;
+	if (drawFBO == passFBO)
+		return true;
+	if (!m_featureControl.mergeRenderPasses || drawFBO->GetExtend().width != passFBO->GetExtend().width || drawFBO->GetExtend().height != passFBO->GetExtend().height)
+		return false;
+	for (uint32 i = 0; i < 8; i++)
+	{
+		if (drawFBO->colorBuffer[i].texture && drawFBO->colorBuffer[i].texture != passFBO->colorBuffer[i].texture)
+			return false;
+	}
+	return !drawFBO->depthBuffer.texture || drawFBO->depthBuffer.texture == passFBO->depthBuffer.texture;
+}
+
+// games often toggle individual render targets or the depth test in between draws, which changes the FBO
+// if the draw only needs a subset of the attachments of the active renderpass then we can stay in it and block writes to the other attachments
+// returns nullptr if merging isn't possible
+PipelineInfo* VulkanRenderer::draw_tryMergeIntoActiveRenderPass(uint32 indexCount)
+{
+	CachedFBOVk* drawFBO = m_state.activeFBO;
+	CachedFBOVk* passFBO = m_state.activeRenderpassFBO;
+	if (!m_featureControl.mergeRenderPasses || !drawFBO || !passFBO || drawFBO == passFBO || m_state.activeRenderpassFBODeleted)
+		return nullptr;
+	if (drawFBO->GetExtend().width != passFBO->GetExtend().width || drawFBO->GetExtend().height != passFBO->GetExtend().height)
+	{
+		m_renderPassMergeStats.differentSize++;
+		return nullptr;
+	}
+	// compare attachments
+	boost::container::static_vector<LatteTexture*, 9> unusedAttachments; // attachments which are only used by the renderpass
+	uint8 blockedColorMask = 0;
+	bool hasDifferentTargets = false;
+	bool hasAdditionalTargets = false;
+	for (uint32 i = 0; i < 8; i++)
+	{
+		LatteTextureView* drawView = drawFBO->colorBuffer[i].texture;
+		LatteTextureView* passView = passFBO->colorBuffer[i].texture;
+		if (drawView == passView)
+			continue;
+		if (!passView)
+			hasAdditionalTargets = true;
+		else if (drawView)
+			hasDifferentTargets = true;
+		else
+		{
+			blockedColorMask |= (1 << i);
+			unusedAttachments.emplace_back(passView->baseTexture);
+		}
+	}
+	if (drawFBO->depthBuffer.texture != passFBO->depthBuffer.texture)
+	{
+		if (!passFBO->depthBuffer.texture)
+			hasAdditionalTargets = true;
+		else if (drawFBO->depthBuffer.texture || LatteMRT::GetActiveDepthBufferMask(LatteGPUState.contextNew))
+			hasDifferentTargets = true; // also if the depth buffer was detached even though depth or stencil test is enabled
+		else
+			unusedAttachments.emplace_back(passFBO->depthBuffer.texture->baseTexture);
+	}
+	if (hasDifferentTargets || hasAdditionalTargets)
+	{
+		if (hasDifferentTargets)
+			m_renderPassMergeStats.differentTargets++;
+		else
+			m_renderPassMergeStats.additionalTargets++;
+		return nullptr;
+	}
+	// the draw must not read any of the unused attachments or textures which require a barrier
+	auto canReadTextures = [&](LatteDecompilerShader* shader, uint32 textureUnitBase, uint64 syncedFlushIndex, bool isVertexStage) -> bool
+	{
+		if (!shader)
+			return true;
+		const sint32 textureCount = shader->resourceMapping.getTextureCount();
+		for (sint32 i = 0; i < textureCount; i++)
+		{
+			LatteTextureViewVk* view = m_state.boundTexture[textureUnitBase + shader->resourceMapping.getRelativeTextureUnitFromRelativeBindingPoint(i)];
+			if (!view)
+				continue;
+			LatteTextureVk* texture = static_cast<LatteTextureVk*>(view->baseTexture);
+			if (texture->m_vkFlushIndex_write != 0 && texture->m_vkFlushIndex_write >= syncedFlushIndex) // 0 if never used as a render target
+				return false;
+			if (isVertexStage && sync_hasPendingCopyWrite(texture))
+				return false;
+			if (std::find(unusedAttachments.begin(), unusedAttachments.end(), view->baseTexture) != unusedAttachments.end())
+				return false;
+		}
+		return true;
+	};
+	const uint64 vertexSyncedIndex = std::min<uint64>(m_state.vertexStageSyncedFlushIndex, m_state.currentFlushIndex);
+	if (!canReadTextures(LatteSHRC_GetActiveVertexShader(), LATTE_CEMU_VS_TEX_UNIT_BASE, vertexSyncedIndex, true) ||
+		!canReadTextures(LatteSHRC_GetActiveGeometryShader(), LATTE_CEMU_GS_TEX_UNIT_BASE, vertexSyncedIndex, true) ||
+		!canReadTextures(LatteSHRC_GetActivePixelShader(), LATTE_CEMU_PS_TEX_UNIT_BASE, m_state.currentFlushIndex, false))
+	{
+		m_renderPassMergeStats.sampled++;
+		return nullptr;
+	}
+	// get pipeline which is compatible with the active renderpass
+	m_state.activeFBO = passFBO;
+	m_state.unmergedFBO = drawFBO;
+	m_state.isMergedDraw = true;
+	m_state.mergedBlockedColorMask = blockedColorMask;
+	PipelineInfo* pipelineInfo = draw_getOrCreateGraphicsPipeline(indexCount);
+	if (pipelineInfo->m_vkrObjPipeline->GetPipeline() == VK_NULL_HANDLE)
+	{
+		m_renderPassMergeStats.pipelineNotReady++;
+		rendertarget_bindFramebufferObject(drawFBO); // also resets merge state
+		return nullptr;
+	}
+	m_renderPassMergeStats.merged++;
+	return pipelineInfo;
+}
+
+PipelineInfo* VulkanRenderer::draw_getPipelineAndMergeRenderPass(uint32 indexCount)
+{
+	// undo the merge of the previous draw in this sequence, the conditions may have changed
+	if (m_state.isMergedDraw && m_state.unmergedFBO)
+		rendertarget_bindFramebufferObject(m_state.unmergedFBO);
+	if (PipelineInfo* pipelineInfo = draw_tryMergeIntoActiveRenderPass(indexCount))
+		return pipelineInfo;
+	return draw_getOrCreateGraphicsPipeline(indexCount);
 }
 
 Renderer::IndexAllocation VulkanRenderer::indexData_reserveIndexMemory(uint32 size)
@@ -1021,17 +1158,48 @@ void VulkanRenderer::SurfaceSync(Latte::E_COHER_CNTL coher, MPTR address, uint32
 		m_state.colorBufferSyncPending = true;
 }
 
+// returns true if a vertex or geometry shader texture has rendertarget writes which are not yet visible to these stages
+// only used if optimizeForTileBasedGPU is set, otherwise every barrier includes all shader stages
+// returns true if the texture was updated by a copy which the vertex stages didn't synchronize with yet
+bool VulkanRenderer::sync_hasPendingCopyWrite(const LatteTextureVk* texture) const
+{
+	return texture->m_vkFlushIndex_copyWrite != 0 && texture->m_vkFlushIndex_copyWrite >= m_state.vertexStageSyncedFlushIndex;
+}
+
+bool VulkanRenderer::sync_vertexStageHasPendingWrites() const
+{
+	for (VkDescriptorSetInfo* dsInfo : {m_state.activeVertexDS, m_state.activeGeometryDS})
+	{
+		if (!dsInfo)
+			continue;
+		for (auto& tex : dsInfo->list_fboCandidates)
+		{
+			if (tex->m_vkFlushIndex_write >= m_state.vertexStageSyncedFlushIndex || sync_hasPendingCopyWrite(tex))
+				return true;
+		}
+	}
+	return false;
+}
+
 void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass)
 {
 	bool writeFlushRequired = withinFeedbackLoopRenderPass; // feedback loop still requires us to emit a barrier
+	// on tile-based GPUs vertex processing for a renderpass normally overlaps with the fragment work of previous renderpasses
+	// a fragment->vertex dependency prevents this, so only include the vertex stages if they actually read a texture with pending writes
+	const bool minimizeVertexSync = m_featureControl.optimizeForTileBasedGPU;
+	const uint64 vertexSyncedIndex = minimizeVertexSync ? m_state.vertexStageSyncedFlushIndex : m_state.currentFlushIndex;
+	bool vertexStageSyncRequired = !minimizeVertexSync;
 
 	if (m_state.activeVertexDS)
 	{
 		for (auto& tex : m_state.activeVertexDS->list_fboCandidates)
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
-			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+			if (tex->m_vkFlushIndex_write >= vertexSyncedIndex || sync_hasPendingCopyWrite(tex))
+			{
 				writeFlushRequired = true;
+				vertexStageSyncRequired = true;
+			}
 		}
 	}
 	if (m_state.activeGeometryDS)
@@ -1039,8 +1207,11 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		for (auto& tex : m_state.activeGeometryDS->list_fboCandidates)
 		{
 			tex->m_vkFlushIndex_read = m_state.currentFlushIndex;
-			if (tex->m_vkFlushIndex_write == m_state.currentFlushIndex)
+			if (tex->m_vkFlushIndex_write >= vertexSyncedIndex || sync_hasPendingCopyWrite(tex))
+			{
 				writeFlushRequired = true;
+				vertexStageSyncRequired = true;
+			}
 		}
 	}
 	if (m_state.activePixelDS)
@@ -1088,10 +1259,20 @@ void VulkanRenderer::sync_inputTexturesChanged(bool withinFeedbackLoopRenderPass
 		else
 		{
 			// dst
-			dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | m_graphicsShaderStageMask;
+			const VkPipelineStageFlags shaderStages = vertexStageSyncRequired ? m_graphicsShaderStageMask : VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+			if (vertexStageSyncRequired)
+			{
+				m_state.vertexStageSyncedFlushIndex = m_state.currentFlushIndex + 1;
+				if (m_featureControl.relaxCopyBarriers)
+				{
+					srcStage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+					memoryBarrier.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+				}
+			}
+			dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | shaderStages;
 			memoryBarrier.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 
-			dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | m_graphicsShaderStageMask;
+			dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | shaderStages;
 			memoryBarrier.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 		}
 
@@ -1140,10 +1321,12 @@ void VulkanRenderer::sync_RenderPassLoadTextures(CachedFBOVk* fboVk)
 		memoryBarrier.srcAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 
 		// dst
-		dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | m_graphicsShaderStageMask;
+		// vertex stage reads are tracked separately via vertexStageSyncedFlushIndex if optimizeForTileBasedGPU is set
+		const VkPipelineStageFlags shaderStages = m_featureControl.optimizeForTileBasedGPU ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : m_graphicsShaderStageMask;
+		dstStage |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | shaderStages;
 		memoryBarrier.dstAccessMask |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 
-		dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | m_graphicsShaderStageMask;
+		dstStage |= VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | shaderStages;
 		memoryBarrier.dstAccessMask |= VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
 
 		vkCmdPipelineBarrier(m_state.currentCommandBuffer, srcStage, dstStage, 0, 1, &memoryBarrier, 0, nullptr, 0, nullptr);
@@ -1233,6 +1416,19 @@ void VulkanRenderer::draw_setRenderPass()
 	bool feedbackLoopHandlesSelfDependency = UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.HasSelfDependency() && !currentSelfDependencyInfo.HasVertexOrGeometrySelfDependency();
 	bool selfDependencyNeedsPassSplit = currentSelfDependencyInfo.HasSelfDependency() && !feedbackLoopHandlesSelfDependency;
 	bool overridePassReuse = selfDependencyNeedsPassSplit && (GetConfig().vk_accurate_barriers || m_state.activePipelineInfo->neverSkipAccurateBarrier);
+	RenderPassEndReason endReason = RenderPassEndReason::SelfDependency;
+	// a fragment->vertex dependency is not possible inside a renderpass
+	if (m_featureControl.optimizeForTileBasedGPU && m_state.descriptorSetsChanged && sync_vertexStageHasPendingWrites())
+	{
+		overridePassReuse = true;
+		endReason = RenderPassEndReason::VertexTexture;
+	}
+	// make prior attachment writes visible to texture reads
+	if (m_renderPassSplitSkipped && currentSelfDependencyInfo.HasSelfDependency())
+	{
+		overridePassReuse = true;
+		endReason = RenderPassEndReason::SplitSkipped;
+	}
 
 	if (!overridePassReuse && m_state.activeRenderpassFBO == fboVk)
 	{
@@ -1243,9 +1439,10 @@ void VulkanRenderer::draw_setRenderPass()
 			m_state.feedbackLoopImageAspect = currentSelfDependencyInfo.GetAspectMask();
 			vkCmdSetAttachmentFeedbackLoopEnableEXT(m_state.currentCommandBuffer, currentSelfDependencyInfo.GetAspectMask());
 		}
+		occlusionQuery_resumeInRenderPass();
 		return;
 	}
-	draw_endRenderPass();
+	draw_endRenderPass(m_state.activeRenderpassFBO != fboVk ? RenderPassEndReason::TargetChange : endReason);
 	if (m_state.descriptorSetsChanged)
 		sync_inputTexturesChanged();
 
@@ -1272,6 +1469,7 @@ void VulkanRenderer::draw_setRenderPass()
 	}
 
 	m_state.activeRenderpassFBO = fboVk;
+	m_state.activeRenderpassFBODeleted = false;
 	if (UseAttachmentFeedbackLoop() && currentSelfDependencyInfo.GetAspectMask() != m_state.feedbackLoopImageAspect)
 	{
 		m_state.feedbackLoopImageAspect = currentSelfDependencyInfo.GetAspectMask();
@@ -1282,18 +1480,72 @@ void VulkanRenderer::draw_setRenderPass()
 	vkObjFramebuffer->flagForCurrentCommandBuffer();
 
 	performanceMonitor.vk.numBeginRenderpassPerFrame.increment();
+	occlusionQuery_resumeInRenderPass();
 }
 
-void VulkanRenderer::draw_endRenderPass()
+void VulkanRenderer::draw_endRenderPass(RenderPassEndReason reason)
 {
 	if (!m_state.activeRenderpassFBO)
 		return;
+	m_renderPassStats[(size_t)reason]++;
+	occlusionQuery_suspendInRenderPass();
 	if (m_featureControl.deviceExtensions.dynamic_rendering)
 		vkCmdEndRenderingKHR(m_state.currentCommandBuffer);
 	else
 		vkCmdEndRenderPass(m_state.currentCommandBuffer);
 	sync_RenderPassStoreTextures(m_state.activeRenderpassFBO);
 	m_state.activeRenderpassFBO = nullptr;
+	m_renderPassSplitSkipped = false;
+	if (!m_pendingStreamoutCopies.empty())
+		bufferCache_flushStreamoutCopies();
+}
+
+void VulkanRenderer::renderPassStats_endFrame()
+{
+	constexpr uint32 LOG_INTERVAL = 120;
+	if (!m_renderPassStatsEnabled || ++m_renderPassStatsFrames < LOG_INTERVAL)
+		return;
+	static constexpr const char* s_reasonNames[] = { "other", "target change", "self dependency", "vertex texture", "split skipped", "buffer upload", "buffer copy",
+		"streamout", "query", "surface copy", "texture copy", "texture clear", "texture upload", "readback", "submit" };
+	static_assert(std::size(s_reasonNames) == (size_t)RenderPassEndReason::Count);
+	std::string text;
+	uint32 total = 0;
+	for (size_t i = 0; i < m_renderPassStats.size(); i++)
+	{
+		total += m_renderPassStats[i];
+		if (m_renderPassStats[i] != 0)
+			text += fmt::format(", {}: {:.1f}", s_reasonNames[i], (float)m_renderPassStats[i] / LOG_INTERVAL);
+	}
+	cemuLog_log(LogType::Force, "Renderpasses per frame: {:.1f}{}", (float)total / LOG_INTERVAL, text);
+	auto& relocStats = g_bufferCacheRelocationStats;
+	cemuLog_log(LogType::Force, "Updates of buffers in use per frame: relocated: {:.1f}, streamout page: {:.1f}, streamout node: {:.1f}, too large: {:.1f}, pending modification: {:.1f}, out of memory: {:.1f}",
+		(float)relocStats.relocated / LOG_INTERVAL, (float)relocStats.streamoutPage / LOG_INTERVAL, (float)relocStats.streamoutNode / LOG_INTERVAL,
+		(float)relocStats.nodeTooLarge / LOG_INTERVAL, (float)relocStats.pendingModification / LOG_INTERVAL, (float)relocStats.outOfMemory / LOG_INTERVAL);
+	relocStats = {};
+	auto& mergeStats = m_renderPassMergeStats;
+	cemuLog_log(LogType::Force, "Target changes per frame: merged draw sequences: {:.1f}, different size: {:.1f}, different targets: {:.1f}, additional targets: {:.1f}, sampled: {:.1f}, pipeline not ready: {:.1f}",
+		(float)mergeStats.merged / LOG_INTERVAL, (float)mergeStats.differentSize / LOG_INTERVAL, (float)mergeStats.differentTargets / LOG_INTERVAL,
+		(float)mergeStats.additionalTargets / LOG_INTERVAL, (float)mergeStats.sampled / LOG_INTERVAL, (float)mergeStats.pipelineNotReady / LOG_INTERVAL);
+	mergeStats = {};
+	cemuLog_log(LogType::Force, "Early submits per frame: {:.1f}", (float)m_earlySubmitStats / LOG_INTERVAL);
+	m_earlySubmitStats = 0;
+	// most frequent texture copies
+	std::vector<std::pair<std::string, uint32>> copies(m_textureCopyStats.begin(), m_textureCopyStats.end());
+	std::sort(copies.begin(), copies.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+	uint32 totalCopies = 0;
+	for (auto& copy : copies)
+		totalCopies += copy.second;
+	cemuLog_log(LogType::Force, "Texture copies per frame: {:.1f}, {} different", (float)totalCopies / LOG_INTERVAL, copies.size());
+	if (copies.size() > 80)
+		copies.resize(80);
+	if (++m_textureCopyStatsLogCount % 5 == 0) // the list is long, don't log it every time
+	{
+		for (auto& copy : copies)
+			cemuLog_log(LogType::Force, "  {:.1f}x {}", (float)copy.second / LOG_INTERVAL, copy.first);
+	}
+	m_textureCopyStats.clear();
+	m_renderPassStats = {};
+	m_renderPassStatsFrames = 0;
 }
 
 // Defined in the Common renderer
@@ -1474,6 +1726,12 @@ void VulkanRenderer::draw_beginSequence()
 	// apply render target
 	LatteMRT::ApplyCurrentState();
 
+	// submit delayed command buffer if the renderpass is about to change
+	if (m_submitAtRenderPassEnd && m_state.activeRenderpassFBO != m_state.activeFBO)
+		SubmitCommandBuffer();
+	else if (submit_shouldSubmitEarly(draw_mayContinueActiveRenderPass()))
+		SubmitCommandBuffer();
+
 	// viewport and scissor box
 	LatteRenderTarget_updateViewport();
 	LatteRenderTarget_updateScissorBox();
@@ -1588,7 +1846,7 @@ void VulkanRenderer::draw_execute_first(uint32 baseVertex, uint32 baseInstance, 
 		LatteBufferCache_Sync(indexMax + baseVertex, baseInstance, instanceCount, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, stageUniformModifiedMask);
 	}
 
-	PipelineInfo* pipeline_info = draw_getOrCreateGraphicsPipeline(count);
+	PipelineInfo* pipeline_info = draw_getPipelineAndMergeRenderPass(count);
 	m_state.activePipelineInfo = pipeline_info;
 
 	auto vkObjPipeline = pipeline_info->m_vkrObjPipeline;
@@ -1744,7 +2002,7 @@ void VulkanRenderer::draw_execute_continued(uint32 baseVertex, uint32 baseInstan
 	if (m_state.activePipelineInfo->minimalStateHash != draw_calculateMinimalGraphicsPipelineHash(vertexShader->compatibleFetchShader, LatteGPUState.contextNew)) [[unlikely]]
 	{
 		// pipeline changed
-		pipeline_info = draw_getOrCreateGraphicsPipeline(count);
+		pipeline_info = draw_getPipelineAndMergeRenderPass(count);
 		m_state.activePipelineInfo = pipeline_info;
 		// if the pipeline is changed then we also need to get the descriptor sets
 		draw_prepareDescriptorSets(pipeline_info, m_state.activeVertexDS, m_state.activePixelDS, m_state.activeGeometryDS);
@@ -1961,7 +2219,14 @@ void VulkanRenderer::draw_endSequence()
 	m_recordedDrawcalls++;
 	if (m_recordedDrawcalls >= m_submitThreshold || hasReadback)
 	{
-		SubmitCommandBuffer();
+		if (!hasReadback && submit_canDeferToRenderPassEnd())
+		{
+			if (!m_submitAtRenderPassEnd)
+				m_renderPassSplitSkipped = true;
+			m_submitAtRenderPassEnd = true;
+		}
+		else
+			SubmitCommandBuffer();
 	}
 }
 

@@ -629,6 +629,13 @@ void PipelineCompiler::InitBlendState(const LatteContextRegister& latteRegister,
 		
 		const auto& blendControlReg = latteRegister.CB_BLENDN_CONTROL[i];
 
+		if (m_blockedColorAttachmentMask & (1 << i))
+		{
+			entry = {};
+			entry.blendEnable = VK_FALSE;
+			entry.colorWriteMask = 0;
+			continue;
+		}
 		entry.colorWriteMask = (renderTargetMask >> (i * 4)) & 0xF;
 		entry.colorBlendOp = GetVkBlendOp(blendControlReg.get_COLOR_COMB_FCN());
 		entry.srcColorBlendFactor = GetVkBlendFactor(blendControlReg.get_COLOR_SRCBLEND());
@@ -1106,6 +1113,9 @@ static void compilePipeline_thread(sint32 threadIndex)
 	// except for one thread which we always run at normal priority to prevent the opposite scenario where all compile threads are starved
 	if(threadIndex != 0)
 		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif BOOST_OS_LINUX
+	if(threadIndex != 0)
+		SetCurrentThreadLowPriority();
 #endif
 	while (!s_compileThreadsShutdownSignal)
 	{

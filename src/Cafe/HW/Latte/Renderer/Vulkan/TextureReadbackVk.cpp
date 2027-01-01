@@ -54,7 +54,7 @@ void LatteTextureReadbackInfoVk::StartTransfer()
 	}
 
 	const auto renderer = VulkanRenderer::GetInstance();
-	renderer->draw_endRenderPass();
+	renderer->draw_endRenderPass(VulkanRenderer::RenderPassEndReason::Readback);
 
 	renderer->barrier_image<VulkanRenderer::ANY_TRANSFER | VulkanRenderer::IMAGE_WRITE, VulkanRenderer::TRANSFER_READ>(baseTexture, region.imageSubresource, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 
@@ -87,3 +87,10 @@ void LatteTextureReadbackInfoVk::ForceFinish()
 	renderer->WaitCommandBufferFinished(m_associatedCommandBufferId);
 }
 
+uint8* LatteTextureReadbackInfoVk::GetData()
+{
+	const auto renderer = VulkanRenderer::GetInstance();
+	if (renderer->m_textureReadbackRequiresInvalidate)
+		renderer->GetMemoryManager()->InvalidateReadbackMemory(renderer->m_textureReadbackBufferMemory, m_buffer_offset, m_image_size);
+	return m_buffer_ptr + m_buffer_offset;
+}

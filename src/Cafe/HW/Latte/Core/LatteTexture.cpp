@@ -359,10 +359,11 @@ bool LatteTexture_DoesWidthHeightMatch(Latte::E_GX2SURFFMT format1, uint32 width
 		return width1 == width2 || height1 == height2;
 }
 
-void LatteTexture_CopySlice(LatteTexture* srcTexture, sint32 srcSlice, sint32 srcMip, LatteTexture* dstTexture, sint32 dstSlice, sint32 dstMip, sint32 srcX, sint32 srcY, sint32 dstX, sint32 dstY, sint32 width, sint32 height)
+void LatteTexture_CopySlice(LatteTexture* srcTexture, sint32 srcSlice, sint32 srcMip, LatteTexture* dstTexture, sint32 dstSlice, sint32 dstMip, sint32 srcX, sint32 srcY, sint32 dstX, sint32 dstY, sint32 width, sint32 height, sint32 sliceCount = 1)
 {
 	if (srcTexture->isDepth != dstTexture->isDepth)
 	{
+		cemu_assert_debug(sliceCount == 1);
 		g_renderer->surfaceCopy_copySurfaceWithFormatConversion(srcTexture, srcMip, srcSlice, dstTexture, dstMip, dstSlice, width, height);
 		return;
 	}
@@ -400,7 +401,7 @@ void LatteTexture_CopySlice(LatteTexture* srcTexture, sint32 srcSlice, sint32 sr
 		return;
 	}
 	// todo - store 'lastUpdated' value per slice/mip and copy it's value when copying the slice data
-	g_renderer->texture_copyImageSubData(srcTexture, srcMip, effectiveSrcX, effectiveSrcY, srcSlice, dstTexture, dstMip, effectiveDstX, effectiveDstY, dstSlice, effectiveCopyWidth, effectiveCopyHeight, 1);
+	g_renderer->texture_copyImageSubData(srcTexture, srcMip, effectiveSrcX, effectiveSrcY, srcSlice, dstTexture, dstMip, effectiveDstX, effectiveDstY, dstSlice, effectiveCopyWidth, effectiveCopyHeight, sliceCount);
 }
 
 bool LatteTexture_GetSubtextureSliceAndMip(LatteTexture* baseTexture, LatteTexture* mipTexture, sint32* baseSliceIndex, sint32* baseMipIndex)
@@ -443,7 +444,18 @@ void LatteTexture_MarkDynamicTextureAsChanged(LatteTextureView* textureView, sin
 	LatteTexture_MarkConnectedTexturesForReloadFromDynamicTextures(textureView->baseTexture);
 }
 
-void LatteTexture_SyncSlice(LatteTexture* srcTexture, sint32 srcSliceIndex, sint32 srcMipIndex, LatteTexture* dstTexture, sint32 dstSliceIndex, sint32 dstMipIndex)
+// returns true if LatteTexture_SyncSlice() can copy multiple slices at once
+bool LatteTexture_CanSyncMultipleSlices(LatteTexture* srcTexture, LatteTexture* dstTexture)
+{
+	if (g_renderer->GetType() != RendererAPI::Vulkan)
+		return false;
+	if (srcTexture->Is3DTexture() || dstTexture->Is3DTexture() || srcTexture->isDepth != dstTexture->isDepth)
+		return false;
+	// a taller source texture can contain multiple destination slices, see special case in LatteTexture_SyncSlice()
+	return srcTexture->height <= dstTexture->height || (srcTexture->height % dstTexture->height) != 0;
+}
+
+void LatteTexture_SyncSlice(LatteTexture* srcTexture, sint32 srcSliceIndex, sint32 srcMipIndex, LatteTexture* dstTexture, sint32 dstSliceIndex, sint32 dstMipIndex, sint32 sliceCount = 1)
 {
 	sint32 srcWidth = srcTexture->width;
 	sint32 srcHeight = srcTexture->height;
@@ -508,7 +520,7 @@ void LatteTexture_SyncSlice(LatteTexture* srcTexture, sint32 srcSliceIndex, sint
 	sint32 copyWidth = std::min(srcWidth, dstWidth);
 	sint32 copyHeight = std::min(srcHeight, dstHeight);
 
-	LatteTexture_CopySlice(srcTexture, srcSliceIndex, srcMipIndex, dstTexture, dstSliceIndex, dstMipIndex, 0, 0, 0, 0, copyWidth, copyHeight);
+	LatteTexture_CopySlice(srcTexture, srcSliceIndex, srcMipIndex, dstTexture, dstSliceIndex, dstMipIndex, 0, 0, 0, 0, copyWidth, copyHeight, sliceCount);
 
 }
 
@@ -526,6 +538,38 @@ void LatteTexture_UpdateTextureFromDynamicChanges(LatteTexture* texture)
 			{
 				cemu_assert_debug(cMipIndex == 0); // values above 0 need testing
 				mipSliceCount >>= cMipIndex;
+			}
+
+			// copy consecutive outdated slices together
+			LatteTexture* srcTexture = texture == baseTexture ? subTexture : baseTexture;
+			if (mipSliceCount > 1 && LatteTexture_CanSyncMultipleSlices(srcTexture, texture))
+			{
+				const sint32 srcSliceOffset = texture == baseTexture ? 0 : texRel->baseSliceIndex;
+				const sint32 srcMip = texture == baseTexture ? cMipIndex : texRel->baseMipIndex + cMipIndex;
+				const sint32 dstSliceOffset = texture == baseTexture ? texRel->baseSliceIndex : 0;
+				const sint32 dstMip = texture == baseTexture ? texRel->baseMipIndex + cMipIndex : cMipIndex;
+				auto getSrcInfo = [&](sint32 slice) { return srcTexture->sliceMipInfo + srcTexture->GetSliceMipArrayIndex(srcSliceOffset + slice, srcMip); };
+				auto getDstInfo = [&](sint32 slice) { return texture->sliceMipInfo + texture->GetSliceMipArrayIndex(dstSliceOffset + slice, dstMip); };
+				for (sint32 firstSlice = 0; firstSlice < mipSliceCount;)
+				{
+					sint32 endSlice = firstSlice;
+					while (endSlice < mipSliceCount && getDstInfo(endSlice)->lastDynamicUpdate < getSrcInfo(endSlice)->lastDynamicUpdate)
+						endSlice++;
+					if (endSlice == firstSlice)
+					{
+						firstSlice++;
+						continue;
+					}
+					LatteTexture_SyncSlice(srcTexture, srcSliceOffset + firstSlice, srcMip, texture, dstSliceOffset + firstSlice, dstMip, endSlice - firstSlice);
+					for (; firstSlice < endSlice; firstSlice++)
+					{
+						LatteTextureSliceMipInfo* dstInfo = getDstInfo(firstSlice);
+						dstInfo->lastDynamicUpdate = getSrcInfo(firstSlice)->lastDynamicUpdate;
+						if (srcTexture->isUpdatedOnGPU)
+							LatteTC_FlagSliceAsGPUUpdated(texture, dstInfo->sliceIndex, dstInfo->mipIndex);
+					}
+				}
+				continue;
 			}
 
 			for (sint32 cSliceIndex = 0; cSliceIndex < mipSliceCount; cSliceIndex++)
